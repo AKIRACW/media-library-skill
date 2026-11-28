@@ -199,6 +199,71 @@ def subtitle_language(name: str) -> str:
     return (normalize_language(m.group(1)) or "unknown") if m else "unknown"
 
 
+# ASS/SSA 样式里字体名是判定字幕语言最可靠的信号（不依赖正文含哪种语言）。
+_ASS_FONT_LANGS = [
+    ("zh-TW", re.compile(r"PMingLiU|MingLiU|新細明體|細明體|標楷體|DFKai|微軟正黑體|Microsoft JhengHei", re.I)),
+    ("ja", re.compile(r"MS Gothic|MS PGothic|MS Mincho|Meiryo|Yu Gothic|Yu Mincho|Hiragino", re.I)),
+    ("ko", re.compile(r"Malgun Gothic|Gulim|Batang|Dotum", re.I)),
+    ("zh-CN", re.compile(r"微软雅黑|Microsoft YaHei|方正黑体|FZHei|黑体|SimHei|宋体|SimSun|华文|楷体|KaiTi", re.I)),
+]
+_KANA_RE = re.compile(r"[\u3040-\u309F\u30A0-\u30FF]")
+_HAN_RE = re.compile(r"[\u4E00-\u9FFF]")
+_LATIN_RE = re.compile(r"[A-Za-z]")
+_SIMPLIFIED_CHARS = set("这这个们来时说国学会东车马鸟风云电断续护贝银钱长门问题为与台体")
+_TRADITIONAL_CHARS = set("這這個們來時說國學會東車馬鳥風雲電斷續護貝銀錢長門問題為與臺體")
+
+
+def detect_subtitle_language(text: str) -> str:
+    """依据字幕正文/样式判定语言，返回 zh-CN/zh-TW/en/ja/ko/unknown 等。
+
+    判定优先级：ASS 字体名 > 日文假名 > 汉字简繁统计 > 纯拉丁字母。
+    """
+    s = str(text or "")
+    if not s.strip():
+        return "unknown"
+    for lang, pattern in _ASS_FONT_LANGS:
+        if pattern.search(s):
+            return lang
+    if _KANA_RE.search(s):
+        return "ja"
+    han = _HAN_RE.findall(s)
+    if han:
+        simp = sum(1 for c in han if c in _SIMPLIFIED_CHARS)
+        trad = sum(1 for c in han if c in _TRADITIONAL_CHARS)
+        return "zh-CN" if simp >= trad else "zh-TW"
+    if _LATIN_RE.search(s):
+        return "en"
+    return "unknown"
+
+
+def detected_language_suffix(lang: str) -> str:
+    """把 detect_subtitle_language 的结果转成 V2.2 字幕后缀，无法识别返回空串。"""
+    normalized = normalize_language(lang) or str(lang or "").strip()
+    return ("." + normalized) if normalized in SUPPORTED_LANGS else ""
+
+
+# ---------------------------------------------------------------- 坏文件名修复
+
+
+_ALL_RECOGNIZED_EXT = VIDEO_EXT | SUB_EXT | AUDIO_EXT | IMAGE_EXT | NFO_EXT
+
+
+def repair_file_name(name: str) -> str:
+    """修复「正文直接粘扩展名」的坏文件名，如 20241212-第8期上mp4 → ...上.mp4。
+
+    已带合法扩展名的文件名原样返回。
+    """
+    s = str(name or "")
+    if not s or ext_of(s) in _ALL_RECOGNIZED_EXT:
+        return s
+    low = s.lower()
+    for ext in sorted(VIDEO_EXT | SUB_EXT, key=len, reverse=True):
+        bare = ext[1:]
+        if low.endswith(bare):
+            return s[:-len(bare)] + ext
+    return s
+
+
 def normalize_subtitle_suffix(suffix: str) -> str:
     s = str(suffix or "")
     m = re.match(r"^\.([a-zA-Z]{2,3}(?:[-_][a-zA-Z]{2,4})?)(.*)$", s)

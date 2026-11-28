@@ -126,7 +126,17 @@ DEFAULT_TYPE = "tv"
 # 115 上没有对应任务时的兜底任务（例如 Variety Shows），至少别落错类型
 TASK_FALLBACK = "tv@115"
 
-STATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state")
+def state_dir() -> str:
+    """状态目录：MEDIA_STATE_DIR 环境变量优先，默认脚本同目录 state/。
+
+    这样在只读/沙箱环境下可以把快照写到工作区，避免 save_state 抛 PermissionError
+    中断 sync 流程。
+    """
+    override = os.environ.get("MEDIA_STATE_DIR", "").strip()
+    return override or os.path.join(os.path.dirname(os.path.abspath(__file__)), "state")
+
+
+STATE_DIR = state_dir()
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -539,7 +549,7 @@ class Jellyfin:
 # ---------------------------------------------------------------- 状态
 
 def state_path(task_id):
-    return os.path.join(STATE_DIR, "inventory-%d.json" % task_id)
+    return os.path.join(state_dir(), "inventory-%d.json" % task_id)
 
 
 def load_state(task_id):
@@ -555,8 +565,7 @@ def load_state(task_id):
 
 
 def save_state(task_id, items, under=""):
-    if not os.path.isdir(STATE_DIR):
-        os.makedirs(STATE_DIR, exist_ok=True)
+    sdir = state_dir()
     p = state_path(task_id)
     s = load_state(task_id)
     merged = s.get("items") or {}
@@ -565,8 +574,15 @@ def save_state(task_id, items, under=""):
     merged.update(items)
     s.update({"task_id": task_id, "scanned_at": datetime.now().isoformat(timespec="seconds"),
               "items": merged})
-    with open(p, "w", encoding="utf-8") as f:
-        json.dump(s, f, ensure_ascii=False, indent=1)
+    try:
+        if not os.path.isdir(sdir):
+            os.makedirs(sdir, exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(s, f, ensure_ascii=False, indent=1)
+    except OSError as e:
+        # 只读/沙箱目录下写快照失败不应中断扫描→刮削→刷库主流程
+        warn("状态快照写入失败（已跳过，不影响本次同步）：%s（%s）" % (p, e))
+        return None
     return p
 
 

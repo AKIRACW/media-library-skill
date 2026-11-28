@@ -124,6 +124,14 @@ def parse_work_name(name: str) -> dict:
     year = m.group(1) if m else ""
     if year:
         s = s.replace(f"({year})", "").strip()
+    # 清洗 [综艺]/[大陆]/[2024] 之类分类前缀标签，保留真正片名
+    segs = [seg.strip() for seg in re.findall(r"\[([^\]]+)\]", s)]
+    if segs:
+        ym = [seg for seg in segs if re.fullmatch(r"(19|20)\d{2}", seg)]
+        if ym and not year:
+            year = ym[-1]
+        s = re.sub(r"\[[^\]]+\]", " ", s)
+        s = re.sub(r"\s+", " ", s).strip()
     s = strip_release_tail(s)
     m = re.match(r"^(.*?)\s*\(([^()]+)\)\s*$", s)
     if m:
@@ -234,6 +242,8 @@ def norm_key(name: str) -> str:
 _CN_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 _CN_SEASON_RE = re.compile(r"^(.*?)第([一二三四五六七八九十\d]+)季\s*$")
 _DATE_EP_RE = re.compile(r"(?<!\d)(\d{1,2})\.(\d{1,2})期[\s\-_]*([上下])")
+# 紧凑日期格式：20241212-第8期上 / 20241212.第8期下
+_COMPACT_DATE_EP_RE = re.compile(r"(?<!\d)(20\d{2})(\d{2})(\d{2})[\s\-_.]*第\s*(\d{1,2})\s*期\s*([上下])")
 
 
 def parse_cn_season(name: str):
@@ -250,18 +260,39 @@ def parse_cn_season(name: str):
 
 
 def parse_date_episode(name: str):
-    """「10.15期-上」→ (10, 15, "上")，供按 TMDB 播出日期映射集号。"""
+    """「10.15期-上」→ (10,15,"上")；「20241212-第8期上」→ (12,12,"上")。
+
+    供按 TMDB 播出日期映射集号；紧凑格式取月、日，年份由调用方按剧集年份校验。
+    """
     m = _DATE_EP_RE.search(name or "")
-    if not m:
+    if m:
+        return int(m.group(1)), int(m.group(2)), m.group(3)
+    m = _COMPACT_DATE_EP_RE.search(name or "")
+    if m:
+        return int(m.group(2)), int(m.group(3)), m.group(5)
+    return None
+
+
+def cross_source_warning(work: dict, lib: "_Library") -> Optional[str]:
+    """同一 tmdb 在别的源已入库时给出提示（Jellyfin 不会合并跨源记录）。"""
+    tid = str((work or {}).get("tmdbId") or "")
+    ds = str((work or {}).get("ds") or "")
+    locs = lib.locations.get(tid) or []
+    others = [loc for loc in locs if ds and not str(loc).startswith(ds + ":")]
+    if not others:
         return None
-    return int(m.group(1)), int(m.group(2)), m.group(3)
+    sources = ", ".join(str(x) for x in others)
+    return "同一 tmdb:%s 在其它源已存在（%s），Jellyfin 可能出现跨源重复条目" % (tid, sources)
 
 
 class _Library:
-    def __init__(self, tmdb_ids: Iterable[str] = (), name_keys: Iterable[str] = ()):
+    def __init__(self, tmdb_ids: Iterable[str] = (), name_keys: Iterable[str] = (),
+                 locations: Optional[dict] = None):
         self.tmdb_ids = {str(x) for x in tmdb_ids}
         self.name_keys = {str(x) for x in name_keys}
         self.count = len(self.name_keys)
+        # tmdb_id -> [ "ds:相对路径", ... ]，用于跨源重复提示
+        self.locations = {str(k): list(v or []) for k, v in (locations or {}).items()}
 
     def has(self, tmdb_id: Any) -> bool:
         return str(tmdb_id) in self.tmdb_ids
@@ -283,10 +314,13 @@ def analyze_entries(
     season_episodes(tmdb_id, season) 可选，用于把「10.15期-上」按播出日期映射成集号。"""
     lib = library or _Library()
     today = today or date.today()
-    all_files = [
-        {"rel": str(e["rel"]).replace("\\", "/"), "name": e["name"], "size": int(e.get("size") or 0)}
-        for e in entries
-    ]
+    all_files = []
+    for e in entries:
+        rel = str(e["rel"]).replace("\\", "/")
+        name = str(e["name"])
+        repaired = rules.repair_file_name(name)
+        all_files.append({"rel": rel, "name": repaired, "size": int(e.get("size") or 0),
+                          "orig_name": name})
     for f in all_files:
         f["dir"] = posixpath.dirname(f["rel"])
 
@@ -369,18 +403,20 @@ def analyze_entries(
             target_name = f["name"]
             season = episode = None
             episodes: Optional[list[int]] = None
-            if not f["ep"] and g["is_series"] and g.get("cn_season") and season_episodes and verified.get("tmdb_id"):
+            if not f["ep"] and g["is_series"] and season_episodes and verified.get("tmdb_id"):
                 d = parse_date_episode(f["name"])
                 if d:
+                    # 有「第X季」用它，否则默认第 1 季（综艺日期型常见）
+                    use_season = g.get("cn_season") or 1
                     try:
-                        eps = season_episodes(verified["tmdb_id"], g["cn_season"]) or []
+                        eps = season_episodes(verified["tmdb_id"], use_season) or []
                     except Exception:
                         eps = []
                     same = [e for e in eps if str(e.get("air_date") or "").endswith(f"-{d[0]:02d}-{d[1]:02d}")]
                     same.sort(key=lambda e: int(e.get("episode_number") or 0))
                     if same:
                         pick = same[0] if (d[2] == "上" or len(same) == 1) else same[-1]
-                        f["ep"] = {"season": g["cn_season"], "episode": int(pick["episode_number"]),
+                        f["ep"] = {"season": use_season, "episode": int(pick["episode_number"]),
                                    "episodes": [int(pick["episode_number"])]}
             if f["ep"]:
                 season = f["ep"]["season"]

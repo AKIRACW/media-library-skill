@@ -8,6 +8,10 @@ description: 媒体库管理（NAS / 115 / 夸克 + Jellyfin）。当用户要�
 一个 Python CLI（`mediactl.py`）+ 一套规则（`rules.py`），用于把下载好的影视文件
 按《家庭影音媒体库整理标准作业规范 V2.2》整理进媒体库，并让 Jellyfin 识别。
 
+**代码位置**：skill 仓库 `C:\Users\AMZ\WorkBuddy\spaces\2026_11_26_11-52-54\media-library-skill\`；
+mfetch 客户端在上一级 `C:\Users\AMZ\WorkBuddy\spaces\2026_11_26_11-52-54\deploy\mfetch\mfetch.py`。
+所有命令都在 skill 仓库目录下执行（`cd` 到该目录再 `python mediactl.py ...`）。
+
 ## 安全门（必须遵守）
 
 - **默认只读**：`incoming analyze`、`organize fix-subs` 不加 `--apply` 都只预演。
@@ -52,6 +56,32 @@ python mediactl.py organize fix-subs --root "\\\\NAS\\media" \
 python mediactl.py sync tv@115 --under "某剧 (2020) [tmdbid-123]" --dry-run
 python mediactl.py sync tv@115 --under "某剧 (2020) [tmdbid-123]" --allow-noop
 python mediactl.py verify 93405 --expect S01:9,S02:7
+# Jellyfin 强制刷新是异步的，刚刷完立即 verify 常拿到旧集数（假阴性）；
+# 加 --wait 秒数反复核验直到达标或超时：
+python mediactl.py verify 275176 --expect S00:44,S01:20 --wait 120
+```
+
+## 环境变量
+
+- `MEDIA_CONSOLE_HOME`：计划/日志根目录（默认 `~/.media-console`）。沙箱里可指到工作区子目录规避只读限制。
+- `MEDIA_STATE_DIR`：mfetch 状态快照目录（默认 `deploy/mfetch/state`）。日志/状态写失败会降级告警，不中断入库或同步。
+- `PYTHONIOENCODING=utf-8`：GBK 终端下避免打印 `✓`/中文崩溃（mediactl 已在 import 时重配 stdout/stderr，通常无需手动设）。
+
+## 自动化增强（2026-11-28）
+
+- **字幕语言判定**：`rules.detect_subtitle_language(text)` 按 ASS 字体名（微软雅黑/方正黑体→zh-CN、PMingLiU→zh-TW、MS Gothic→ja）与简繁/假名字符统计判定，`detected_language_suffix()` 产出标准语言后缀。核对无扩展名线索的双语字幕时用它确认，不要凭片名猜。
+- **综艺日期型文件名**：`parse_date_episode` 兼容 `10.15期-上` 与 `20241212-第8期上`；配合 `season_episodes`（TMDB 播出日期）自动映射到 SxxEyy；缺中文季名时季号回退为 1。Analyze 会把目标定为 `Variety Shows/...`。
+- **坏文件名修复**：`rules.repair_file_name()` 给漏掉扩展名点的文件名补点（如 `20241212-第8期上mp4`），分析时用修复名判定类型/集号，源文件 rel 保留原名，apply 时按原名移动、按修复名命名。
+- **跨源重复提示**：`cross_source_warning(work, lib)` 在库里同 tmdb 有多条来源记录时给出提示（Jellyfin 不会自动合并跨源 strm）。
+- **预演隔离**：`quarantine_candidates()` 排除本次计划要移动的文件，预演不再把坏名视频误报成「待隔离」。
+
+## 测试
+
+```bash
+# 在本机沙箱里 tempfile 需要指到工作区（否则 WinError 3/5），并以完整权限运行
+$env:TMPDIR="C:\Users\AMZ\WorkBuddy\spaces\2026_11_26_11-52-54\.tmptest"
+$env:TEMP=$env:TMPDIR; $env:TMP=$env:TMPDIR
+python -m unittest discover -s tests -v   # 61 例全绿
 ```
 
 ## 典型流程

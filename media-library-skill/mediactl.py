@@ -23,6 +23,16 @@ import sys
 import time
 from pathlib import Path
 
+# GBK 终端下打印 ✓/中文等会抛 UnicodeEncodeError；导入时就重配置为 UTF-8。
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+try:
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
 import incoming
 import rules
 import source
@@ -331,6 +341,28 @@ TASK_BY_TYPE = {
 DS_TAG = {"quark": "qk", "115": "115", "nas": "nas"}
 
 
+def quarantine_candidates(src, all_files, planned_sources):
+    """待隔离的垃圾文件：在作品/季目录下、是垃圾、且不在本次计划移动清单中。
+
+    预演时文件还未真正移走，若不排除 planned_sources，坏名文件会被误报为待隔离。
+    """
+    work_dirs = set()
+    for s_rel in planned_sources:
+        d = posixpath.dirname(s_rel)
+        if rules.is_season_dir(posixpath.basename(d)):
+            d = posixpath.dirname(d)
+        work_dirs.add(d)
+    out = []
+    for f in all_files:
+        if f["rel"] in planned_sources:
+            continue
+        if not any(f["rel"].startswith(w + "/") for w in work_dirs):
+            continue
+        if rules.is_junk(f["name"]) and not rules.is_video(f["name"]):
+            out.append(f)
+    return out
+
+
 def sync_after_apply(plan, moved_pairs) -> None:
     """入库后自动扫 strm + LitePan 刮削 + 刷 Jellyfin，避免漏掉刮削这一步。"""
     ds = plan.get("ds") or ""
@@ -405,27 +437,22 @@ def cmd_incoming_apply(args) -> int:
 
     # 垃圾隔离：作品根与文件目录下的非视频/非字幕文件
     all_files = src.walk("Incoming")
-    work_dirs = set()
-    for s_rel, _ in moved_pairs:
-        d = posixpath.dirname(s_rel)
-        if rules.is_season_dir(posixpath.basename(d)):
-            d = posixpath.dirname(d)
-        work_dirs.add(d)
-    for f in all_files:
-        if not any(f["rel"].startswith(w + "/") for w in work_dirs):
-            continue
-        if rules.is_junk(f["name"]) and not rules.is_video(f["name"]):
-            tail = f["rel"][len("Incoming/"):] if f["rel"].startswith("Incoming/") else f["rel"]
-            q = src.quarantine(tail, "Incoming", "")
-            if dry:
-                print(f"预演隔离：{f['rel']} -> {q}")
-            else:
-                try:
-                    src.move(f["rel"], q)
-                except Exception as e:
-                    failures.append({"source": f["rel"], "target": q, "error": str(e)})
-                    continue
-            quarantine.append({"source": f["rel"], "target": q})
+    planned_sources = {s_rel for s_rel, _ in moved_pairs} | {
+        f["source"] for w in plan["works"] if w.get("verdict") == "new"
+        for f in (list(w.get("files") or []) + list(w.get("companions") or []))
+    }
+    for f in quarantine_candidates(src, all_files, planned_sources):
+        tail = f["rel"][len("Incoming/"):] if f["rel"].startswith("Incoming/") else f["rel"]
+        q = src.quarantine(tail, "Incoming", "")
+        if dry:
+            print(f"预演隔离：{f['rel']} -> {q}")
+        else:
+            try:
+                src.move(f["rel"], q)
+            except Exception as e:
+                failures.append({"source": f["rel"], "target": q, "error": str(e)})
+                continue
+        quarantine.append({"source": f["rel"], "target": q})
 
     # 回收空目录（不删 Incoming 根）
     cleaned = []
@@ -452,10 +479,14 @@ def cmd_incoming_apply(args) -> int:
     }
     if not dry:
         log = home_dir() / "logs" / "incoming.jsonl"
-        log.parent.mkdir(parents=True, exist_ok=True)
-        with log.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(result, ensure_ascii=False) + "\n")
-        result["log"] = str(log)
+        try:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            with log.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(result, ensure_ascii=False) + "\n")
+            result["log"] = str(log)
+        except OSError as e:
+            # 日志目录不可写（只读/沙箱）不应让已完成的入库动作报错
+            print(f"警告：写入入库日志失败（不影响入库结果）：{log}（{e}）", file=sys.stderr)
 
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if not dry and moved and not args.no_sync and (args.sync or plan.get("ds")):
@@ -542,11 +573,42 @@ def cmd_sync(args) -> int:
     return run_mfetch(["sync"] + params)
 
 
+def wait_until(check, timeout=0, interval=0):
+    """轮询 check() 直到返回非空结果或超时；timeout<=0 表示只试一次。
+
+    Jellyfin 强制刷新是异步的，立即 verify 常拿到刷新前的旧集数，造成假阴性。
+    """
+    deadline = time.time() + max(0, float(timeout))
+    while True:
+        result = check()
+        if result:
+            return result
+        if time.time() >= deadline:
+            return None
+        if interval > 0:
+            time.sleep(float(interval))
+
+
 def cmd_verify(args) -> int:
     params = ["verify", str(args.tmdb), "--json"]
     if args.expect:
         params += ["--expect", args.expect]
-    return run_mfetch(params)
+    if not getattr(args, "wait", 0):
+        return run_mfetch(params)
+
+    # Jellyfin 刷新异步：反复调用 verify 直到 ok=true 或超时
+    deadline = time.time() + float(args.wait)
+    rc = 4
+    last = None
+    while True:
+        rc = run_mfetch(params)
+        if rc == 0:
+            return 0
+        last = rc
+        if time.time() >= deadline:
+            print(f"verify 等待 {args.wait}s 后仍未达到期望集数（最后返回 {last}）", file=sys.stderr)
+            return last or 4
+        time.sleep(min(5, max(1, float(args.wait) / 6)))
 
 
 def cmd_rules_export(args) -> int:
@@ -613,6 +675,8 @@ def main(argv=None) -> int:
     v = sub.add_parser("verify")
     v.add_argument("tmdb", type=int)
     v.add_argument("--expect", default="")
+    v.add_argument("--wait", type=int, default=0, metavar="秒",
+                   help="等待 Jellyfin 异步刷新，反复核验直到达标或超时（0=不等）")
     v.set_defaults(fn=cmd_verify)
 
     r = sub.add_parser("rules")
