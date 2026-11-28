@@ -1,4 +1,4 @@
-﻿# media-library-skill
+# media-library-skill
 
 给 Agent 用的媒体库管理 skill：**媒体库整理 / 新增媒体入库 / 增量同步与补片**，以 Python 单 CLI 形式发布，默认只读预演，写入前必须显式 `--apply` 并经过用户确认。
 
@@ -16,7 +16,7 @@
 ## 快速开始
 
 ```bash
-python -m unittest discover -s tests        # 40 个用例
+python -m unittest discover -s tests        # 41 个用例
 python mediactl.py doctor --deep            # ffprobe / TMDB / LitePan / Jellyfin
 python mediactl.py rules export             # 生成 rules.json（mfetch 共用）
 
@@ -94,7 +94,7 @@ media-library-skill/
   incoming.py          扫描/分组/计划
   source.py            LocalSource / CloudSource
   tmdb.py              TMDB 客户端
-  tests/               40 个单测
+  tests/               41 个单测
   SKILL.md             Agent skill 定义
   archive/             旧一次性原型（整理/字幕修复/重命名）
 deploy/mfetch/mfetch.py  STRM/扫描/刮削/Jellyfin 同步

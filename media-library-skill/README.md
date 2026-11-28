@@ -1,8 +1,8 @@
-# 媒体库管理 Skill
+﻿# 媒体库管理 Skill
 
 从 WebUI 收敛出来的「Agent 通用 skill」内核：一个 Python CLI + 一套规则，不依赖 Node 服务、不依赖浏览器。任何 Agent 只要会调用命令行，就能扫描、分析、入库、纠偏、同步、核验。
 
-当前进度：**40 个 unittest 通过**；本地、115、夸克三端都做过真实只读与写入验证（115/夸克已跑过真实 move/rename/隔离，并验证过回滚）。
+当前进度：**41 个 unittest 通过**；本地、115、夸克三端都做过真实只读与写入验证（115/夸克已跑过真实 move/rename/隔离，并验证过回滚）。
 
 ## 安装（重要）
 
@@ -52,7 +52,7 @@ media-library-skill/
 ├─ source.py               # 数据源：LocalSource（本地/UNC）+ CloudSource（115/夸克，LitePan）
 ├─ mediactl.py             # CLI：doctor / incoming / organize / sync / verify / rules
 ├─ rules.json              # `mediactl rules export` 产物，供 mfetch.py 读取
-├─ tests/                  # 40 个用例
+├─ tests/                  # 41 个用例
 └─ archive/organize-prototypes/  # 从 .tmp 抽出的云端整理原型（JS，仅参考）
 ```
 
