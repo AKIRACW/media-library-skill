@@ -1,0 +1,19 @@
+﻿# Local / transient
+.tmp/
+tools/
+media-organizer-webui/
+deploy/mfetch/state/
+deploy/mfetch/services.json
+deploy/mfetch/__pycache__/
+**/__pycache__/
+*.pyc
+
+# Secrets & logs
+.env
+secrets*.json
+*.log
+*.jsonl
+
+# OS/editor
+.DS_Store
+Thumbs.db

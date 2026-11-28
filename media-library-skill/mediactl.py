@@ -1,0 +1,517 @@
+"""mediactl —— 媒体库管理 skill 的命令行入口。
+
+用法：
+  python mediactl.py doctor [--deep]
+  python mediactl.py incoming analyze --root "\\\\nas\\media" [--out plan.json]
+  python mediactl.py incoming apply --plan plan.json [--apply]
+  python mediactl.py sync tv@115 --under "某剧" [--dry-run] [--allow-noop]
+  python mediactl.py verify 93405 [--expect S01:9,S02:7]
+  python mediactl.py rules export [--out rules.json]
+
+原则：默认只读；`--apply` 才写；写入禁止覆盖；所有输出可 `--json`。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import posixpath
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import incoming
+import rules
+import source
+import tmdb
+
+
+def home_dir() -> Path:
+    p = Path(os.environ.get("MEDIA_CONSOLE_HOME") or (Path.home() / ".media-console"))
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def mfetch_path() -> Path:
+    return Path(__file__).resolve().parent.parent / "deploy" / "mfetch" / "mfetch.py"
+
+
+def run_mfetch(args: list[str]) -> int:
+    mp = mfetch_path()
+    if not mp.exists():
+        print(f"找不到 mfetch.py：{mp}", file=sys.stderr)
+        return 2
+    return subprocess.call([sys.executable, str(mp)] + args, cwd=str(mp.parent))
+
+
+# ---------------------------------------------------------------- doctor
+
+
+def cmd_doctor(args) -> int:
+    checks = []
+    checks.append({"name": "ffprobe", "ok": bool(shutil.which("ffprobe")),
+                   "detail": shutil.which("ffprobe") or "not found"})
+    tinfo = tmdb.info()
+    checks.append({"name": "tmdb", "ok": tinfo["configured"],
+                   "detail": f"source={tinfo['source']} mode={tinfo['mode']}"})
+    mp = mfetch_path()
+    checks.append({"name": "mfetch", "ok": mp.exists(), "detail": str(mp)})
+    if args.deep:
+        try:
+            sys.path.insert(0, str(mp.parent))
+            import mfetch  # type: ignore
+            lp = mfetch.LitePan()
+            lp.login()
+            checks.append({"name": "litepan", "ok": True, "detail": "login ok"})
+        except Exception as e:
+            checks.append({"name": "litepan", "ok": False, "detail": str(e)})
+        try:
+            import mfetch  # type: ignore
+            jf = mfetch.Jellyfin()
+            data = jf.call("/System/Info")
+            checks.append({"name": "jellyfin", "ok": bool(data),
+                           "detail": str(data.get("Version") or "")})
+        except Exception as e:
+            checks.append({"name": "jellyfin", "ok": False, "detail": str(e)})
+    ok = all(c["ok"] for c in checks)
+    if args.json:
+        print(json.dumps({"ok": ok, "checks": checks}, ensure_ascii=False, indent=2))
+    else:
+        for c in checks:
+            print(f"[{'ok' if c['ok'] else '!!'}] {c['name']:<8} {c['detail']}")
+    return 0 if ok else 1
+
+
+# ---------------------------------------------------------------- incoming
+
+
+def cmd_incoming_analyze(args) -> int:
+    if args.ds:
+        src = source.CloudSource(args.ds)
+        root = f"{args.ds}:/MEDIA"
+        label = f"{args.ds} 云端"
+    else:
+        if not args.root:
+            print("本地分析需要 --root；云端分析用 --ds 115|quark", file=sys.stderr)
+            return 2
+        root = str(Path(args.root).resolve())
+        src = source.LocalSource(root)
+        label = root
+    if not src.exists("Incoming"):
+        print(f"没有 Incoming：{label}", file=sys.stderr)
+        return 2
+    entries = src.walk("Incoming", max_files=args.max_files)
+    lib = src.library_index()
+    library = incoming._Library(lib["tmdb_ids"], lib["name_keys"])
+    cred = tmdb.resolve_credential()
+
+    def verify(media_type, title, original, year):
+        return tmdb.verify(media_type, title, original, year, cred)
+
+    def season_episodes(show_id, season):
+        return tmdb.season_details(show_id, season, cred).get("episodes") or []
+
+    plan = incoming.analyze_entries(entries, verify, library, season_episodes=season_episodes)
+    plan.update({"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "root": root,
+                 "ds": args.ds or "", "label": label,
+                 "entries": entries, "overrides": {}, "review": {"works": {}}})
+    out = Path(args.out) if args.out else home_dir() / "plans" / f"incoming-{time.strftime('%Y%m%d-%H%M%S')}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if args.json:
+        print(json.dumps({"plan": str(out), "summary": plan["summary"]}, ensure_ascii=False))
+    else:
+        s = plan["summary"]
+        print(f"扫描 {s['files']} 文件 / {s['videos']} 视频 / {s['works']} 作品；"
+              f"新增 {s['newWorks']}、已存在 {s['existsWorks']}、待确认 {s['uncertainWorks']}")
+        for w in plan["works"]:
+            flag = {"new": "+", "exists": "=", "uncertain": "?"}.get(w["verdict"], " ")
+            print(f"[{flag}] {w['typeDir']}/{w['title']} ({w['year']}) tmdb={w['tmdbId']} "
+                  f"files={len(w['files'])}+{len(w['companions'])}  {w['targetDir']}")
+        print(f"\n计划已写入：{out}")
+        print("下一步先确认作品信息：python mediactl.py incoming confirm --plan \"%s\" --all" % out)
+        print("（识别有误时用 --work <key> --title <正确片名> [--year 年份] 纠正）")
+    return 0
+
+
+def _open_plan_source(plan: dict):
+    if plan.get("ds"):
+        return source.CloudSource(plan["ds"])
+    return source.LocalSource(str(Path(plan["root"]).resolve()))
+
+
+def _rebuild_plan(plan: dict, overrides: dict) -> dict:
+    src = _open_plan_source(plan)
+    entries = plan["entries"]
+    lib = src.library_index()
+    library = incoming._Library(lib["tmdb_ids"], lib["name_keys"])
+    cred = tmdb.resolve_credential()
+
+    def verify(media_type, title, original, year):
+        return tmdb.verify(media_type, title, original, year, cred)
+
+    def season_episodes(show_id, season):
+        return tmdb.season_details(show_id, season, cred).get("episodes") or []
+
+    newp = incoming.analyze_entries(entries, verify, library,
+                                    season_episodes=season_episodes, overrides=overrides)
+    newp.update({"at": plan.get("at"), "root": plan.get("root"), "ds": plan.get("ds", ""),
+                 "label": plan.get("label", ""), "entries": entries, "overrides": overrides,
+                 "review": {"works": dict((plan.get("review") or {}).get("works") or {})}})
+    return newp
+
+
+def cmd_incoming_confirm(args) -> int:
+    path = Path(args.plan)
+    plan = json.loads(path.read_text(encoding="utf-8"))
+    if not plan.get("entries"):
+        print("这份计划来自旧版本，缺少确认所需信息；请重新 incoming analyze。", file=sys.stderr)
+        return 2
+    overrides = dict(plan.get("overrides") or {})
+    if args.work and args.title:
+        overrides[args.work] = {"title": args.title.strip(), "year": (args.year or "").strip()}
+    elif args.work and args.year and not args.title:
+        print("改年份时请同时给出 --title（或用正确片名重新识别）", file=sys.stderr)
+        return 2
+    if overrides != (plan.get("overrides") or {}):
+        plan = _rebuild_plan(plan, overrides)
+    review = plan.setdefault("review", {"works": {}})
+    works_review = review.setdefault("works", {})
+    if args.all:
+        for w in plan["works"]:
+            works_review[w["key"]] = {"confirmed": True}
+    elif args.work:
+        if not any(w["key"] == args.work for w in plan["works"]):
+            print(f"计划里没有这个作品 key：{args.work}", file=sys.stderr)
+            return 2
+        works_review.setdefault(args.work, {})["confirmed"] = True
+    else:
+        print("请给 --all（全部确认）或 --work KEY（逐个确认/纠正）", file=sys.stderr)
+        return 2
+    path.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    print(f"已更新确认状态：{path}")
+    for w in plan["works"]:
+        ok = bool((works_review.get(w["key"]) or {}).get("confirmed"))
+        flag = {"new": "+", "exists": "=", "uncertain": "?"}.get(w["verdict"], " ")
+        print(f"[{'✓' if ok else ' '}] {flag} {w['typeDir']}/{w['title']} ({w['year']}) "
+              f"tmdb={w['tmdbId']}  {w['targetDir']}")
+        print(f"      key={w['key']}")
+    pending = [w["key"] for w in plan["works"] if w["verdict"] == "new"
+               and not (works_review.get(w["key"]) or {}).get("confirmed")]
+    if pending:
+        print(f"\n还有 {len(pending)} 个新增作品未确认。")
+    else:
+        print("\n全部新增作品已确认；可以执行："
+              f"python mediactl.py incoming apply --plan \"{path}\" --apply")
+    return 0
+
+
+def _safe_join(root: Path, rel: str) -> Path:
+    rel = str(rel).replace("\\", "/").lstrip("/")
+    p = (root / rel).resolve()
+    if root != p and root not in p.parents:
+        raise source.SourceError(f"路径越界：{rel}")
+    return p
+
+
+TASK_BY_TYPE = {
+    "TV Shows": "tv", "Movies": "movie", "Anime": "anime",
+    "Variety Shows": "variety", "Concerts": "concerts", "Documentary": "documentary",
+}
+DS_TAG = {"quark": "qk", "115": "115", "nas": "nas"}
+
+
+def sync_after_apply(plan, moved_pairs) -> None:
+    """入库后自动扫 strm + LitePan 刮削 + 刷 Jellyfin，避免漏掉刮削这一步。"""
+    ds = plan.get("ds") or ""
+    tag = DS_TAG.get(ds, ds)
+    pairs = set()
+    for _, t in moved_pairs:
+        parts = t.split("/")
+        if len(parts) < 2 or parts[0] == "Kids":
+            continue
+        group = TASK_BY_TYPE.get(parts[0])
+        if not group:
+            continue
+        under = posixpath.dirname(t)[len(parts[0]) + 1:]
+        pairs.add((f"{group}@{tag}", under))
+    for task, under in sorted(pairs):
+        print(f"自动同步：{task} --under {under!r}（扫描 → LitePan 刮削 → 刷 Jellyfin）")
+        rc = run_mfetch(["sync", task, "--under", under,
+                         "--allow-new-scope", "--allow-noop"])
+        if rc != 0:
+            print(f"同步返回 {rc}；可手动重跑：python mediactl.py sync {task} "
+                  f"--under \"{under}\" --allow-noop", file=sys.stderr)
+
+
+def cmd_incoming_apply(args) -> int:
+    plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+    if args.apply:
+        works_review = (plan.get("review") or {}).get("works") or {}
+        pending = [w["key"] for w in plan["works"] if w["verdict"] == "new"
+                   and not (works_review.get(w["key"]) or {}).get("confirmed")]
+        if pending:
+            print(f"还有 {len(pending)} 个新增作品未确认，拒绝写入。", file=sys.stderr)
+            print("请先让用户确认作品信息，然后运行：", file=sys.stderr)
+            print(f'  python mediactl.py incoming confirm --plan "{args.plan}" --all', file=sys.stderr)
+            print("识别有误时：--work <key> --title <正确片名> [--year 年份]", file=sys.stderr)
+            return 2
+    if plan.get("ds"):
+        src = source.CloudSource(plan["ds"])
+        root: Path | None = None
+    else:
+        src = source.LocalSource(str(Path(plan["root"]).resolve()))
+        root = Path(plan["root"]).resolve()
+    dry = not args.apply
+    moved = failed = 0
+    failures = []
+    moved_pairs = []
+    quarantine = []
+    for w in plan["works"]:
+        if w["verdict"] != "new" or (args.only and w["key"] not in args.only):
+            continue
+        for f in list(w["files"]) + list(w["companions"]):
+            s_rel, t_rel = f["source"], f["target"]
+            try:
+                if dry:
+                    print(f"预演：{s_rel} -> {t_rel}")
+                else:
+                    src.move(s_rel, t_rel)
+                moved += 1
+                moved_pairs.append((s_rel, t_rel))
+            except source.SourceConflict as e:
+                failed += 1
+                failures.append({"source": s_rel, "target": t_rel, "error": str(e)})
+            except Exception as e:
+                failed += 1
+                failures.append({"source": s_rel, "target": t_rel, "error": str(e)})
+
+    # 垃圾隔离：作品根与文件目录下的非视频/非字幕文件
+    all_files = src.walk("Incoming")
+    work_dirs = set()
+    for s_rel, _ in moved_pairs:
+        d = posixpath.dirname(s_rel)
+        if rules.is_season_dir(posixpath.basename(d)):
+            d = posixpath.dirname(d)
+        work_dirs.add(d)
+    for f in all_files:
+        if not any(f["rel"].startswith(w + "/") for w in work_dirs):
+            continue
+        if rules.is_junk(f["name"]) and not rules.is_video(f["name"]):
+            tail = f["rel"][len("Incoming/"):] if f["rel"].startswith("Incoming/") else f["rel"]
+            q = src.quarantine(tail, "Incoming", "")
+            if dry:
+                print(f"预演隔离：{f['rel']} -> {q}")
+            else:
+                try:
+                    src.move(f["rel"], q)
+                except Exception as e:
+                    failures.append({"source": f["rel"], "target": q, "error": str(e)})
+                    continue
+            quarantine.append({"source": f["rel"], "target": q})
+
+    # 回收空目录（不删 Incoming 根）
+    cleaned = []
+    if not dry and moved:
+        for s_rel, _ in moved_pairs:
+            for d in src.cleanup_empty_parents(s_rel):
+                if d not in cleaned:
+                    cleaned.append(d)
+
+    verified = 0
+    if not dry:
+        for _, t_rel in moved_pairs:
+            try:
+                if src.exists(t_rel):
+                    verified += 1
+            except Exception:
+                pass
+
+    result = {
+        "at": time.strftime("%Y-%m-%dT%H:%M:%S"), "root": plan.get("root"), "ds": plan.get("ds", ""), "dryRun": dry,
+        "planned": len(moved_pairs), "moved": moved, "failed": failed,
+        "verified": verified, "quarantined": len(quarantine), "cleaned": len(cleaned),
+        "failures": failures[:100], "cleanedDirs": cleaned[:100],
+    }
+    if not dry:
+        log = home_dir() / "logs" / "incoming.jsonl"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(result, ensure_ascii=False) + "\n")
+        result["log"] = str(log)
+
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if not dry and moved and not args.no_sync and (args.sync or plan.get("ds")):
+        sync_after_apply(plan, moved_pairs)
+    return 0 if failed == 0 else 1
+
+
+# ---------------------------------------------------------------- 其它
+
+
+def cmd_organize_fix_subs(args) -> int:
+    import re
+    root = Path(args.root).resolve()
+    src = source.LocalSource(str(root))
+    rel_dir = args.dir.replace("\\", "/").strip("/")
+    items = src.list_dir(rel_dir)
+    videos = [i for i in items if not i["is_dir"] and rules.is_video(i["name"])]
+    subs = [i for i in items if not i["is_dir"] and rules.is_subtitle(i["name"])]
+    ep_of = {}
+    for v in videos:
+        info = rules.parse_episodes(v["name"])
+        if info:
+            ep_of[info["episodes"][0]] = v["name"]
+    if not ep_of:
+        print(f"{rel_dir} 下没有可识别的剧集视频", file=sys.stderr)
+        return 2
+    jobs, errors = [], []
+    for s in subs:
+        info = rules.parse_episodes(s["name"])
+        if not info:
+            errors.append(f"{s['name']}：识别不到 SxxEyy")
+            continue
+        season, ep = info["season"], info["episodes"][0]
+        new_ep = ep + args.delta
+        if new_ep not in ep_of:
+            errors.append(f"{s['name']}：E{ep:02d} → E{new_ep:02d} 不在视频集号里")
+            continue
+        code = rules.ep_code(season, new_ep)
+        new_name = re.sub(r"S\d{2}E\d{2}", code, s["name"], count=1)
+        if new_name == s["name"]:
+            errors.append(f"{s['name']}：替换集号后没有变化")
+            continue
+        if any(i["name"] == new_name for i in items):
+            errors.append(f"{s['name']} → {new_name}：目标已存在")
+            continue
+        jobs.append({"source": f"{rel_dir}/{s['name']}", "target": f"{rel_dir}/{new_name}",
+                     "from": f"S{season:02d}E{ep:02d}", "to": code})
+    for j in jobs:
+        print(("预演：" if not args.apply else "改名：") + f"{j['source']} -> {j['target']}")
+    for e in errors:
+        print("跳过：" + e, file=sys.stderr)
+    if errors and not args.allow_partial:
+        print(f"\n有 {len(errors)} 个问题，整批未执行（要部分执行加 --allow-partial）。", file=sys.stderr)
+        return 1
+    done = 0
+    if args.apply:
+        for j in jobs:
+            name = posixpath.basename(j["source"])
+            new_name = posixpath.basename(j["target"])
+            try:
+                src.rename(j["source"], new_name)
+                done += 1
+            except Exception as e:
+                errors.append(f"{j['source']}：{e}")
+        if done:
+            log = home_dir() / "logs" / "organize.jsonl"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            with log.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                     "root": str(root), "dir": rel_dir, "delta": args.delta,
+                                     "jobs": jobs, "done": done}, ensure_ascii=False) + "\n")
+            print(f"完成 {done} 个改名；日志 {log}")
+    return 0 if not errors else 1
+
+
+def cmd_sync(args) -> int:
+    params = [args.task]
+    if args.under:
+        params += ["--under", args.under]
+    if args.dry_run:
+        params.append("--dry-run")
+    if args.allow_noop:
+        params.append("--allow-noop")
+    return run_mfetch(["sync"] + params)
+
+
+def cmd_verify(args) -> int:
+    params = ["verify", str(args.tmdb), "--json"]
+    if args.expect:
+        params += ["--expect", args.expect]
+    return run_mfetch(params)
+
+
+def cmd_rules_export(args) -> int:
+    spec = rules.mfetch_spec()
+    out = Path(args.out) if args.out else Path(__file__).resolve().parent / "rules.json"
+    out.write_text(json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(str(out))
+    return 0
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="mediactl", description="媒体库管理 skill CLI")
+    p.add_argument("--json", action="store_true", help="JSON 输出（部分命令）")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    d = sub.add_parser("doctor")
+    d.add_argument("--deep", action="store_true", help="额外检查 LitePan/Jellyfin")
+    d.add_argument("--json", action="store_true")
+    d.set_defaults(fn=cmd_doctor)
+
+    inc = sub.add_parser("incoming")
+    isub = inc.add_subparsers(dest="sub", required=True)
+    a = isub.add_parser("analyze")
+    a.add_argument("--root", default="")
+    a.add_argument("--ds", choices=["115", "quark"], default="")
+    a.add_argument("--max-files", type=int, default=6000)
+    a.add_argument("--out", default="")
+    a.add_argument("--json", action="store_true")
+    a.set_defaults(fn=cmd_incoming_analyze)
+
+    ap = isub.add_parser("apply")
+    ap.add_argument("--plan", required=True)
+    ap.add_argument("--apply", action="store_true", help="真正写入（默认只预演）")
+    ap.add_argument("--only", nargs="*", default=[], help="只执行指定的 work key")
+    ap.add_argument("--sync", action="store_true", help="入库后强制同步（本地计划默认不自动同步）")
+    ap.add_argument("--no-sync", action="store_true", help="入库后不自动同步（云端计划默认自动）")
+    ap.set_defaults(fn=cmd_incoming_apply)
+
+    cp = isub.add_parser("confirm", help="确认作品信息（或纠正片名）后才能 apply")
+    cp.add_argument("--plan", required=True)
+    cp.add_argument("--all", action="store_true", help="全部新增作品确认无误")
+    cp.add_argument("--work", default="", help="要确认/纠正的 work key")
+    cp.add_argument("--title", default="", help="正确的作品名称（会重新查 TMDB）")
+    cp.add_argument("--year", default="", help="可选年份")
+    cp.set_defaults(fn=cmd_incoming_confirm)
+
+    org = sub.add_parser("organize")
+    osub = org.add_subparsers(dest="sub", required=True)
+    fs = osub.add_parser("fix-subs", help="按集号偏移对齐字幕（默认只预演）")
+    fs.add_argument("--root", required=True)
+    fs.add_argument("--dir", required=True, help="相对媒体库根的作品/季目录")
+    fs.add_argument("--delta", type=int, required=True, help="集号偏移，例如 -24")
+    fs.add_argument("--apply", action="store_true")
+    fs.add_argument("--allow-partial", action="store_true")
+    fs.set_defaults(fn=cmd_organize_fix_subs)
+
+    s = sub.add_parser("sync")
+    s.add_argument("task")
+    s.add_argument("--under", default="")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--allow-noop", action="store_true")
+    s.set_defaults(fn=cmd_sync)
+
+    v = sub.add_parser("verify")
+    v.add_argument("tmdb", type=int)
+    v.add_argument("--expect", default="")
+    v.set_defaults(fn=cmd_verify)
+
+    r = sub.add_parser("rules")
+    rsub = r.add_subparsers(dest="sub", required=True)
+    re_ = rsub.add_parser("export")
+    re_.add_argument("--out", default="")
+    re_.set_defaults(fn=cmd_rules_export)
+
+    args = p.parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
