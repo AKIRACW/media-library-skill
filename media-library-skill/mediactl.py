@@ -88,6 +88,116 @@ def cmd_doctor(args) -> int:
 # ---------------------------------------------------------------- incoming
 
 
+def _human_size(n) -> str:
+    try:
+        n = float(n)
+    except (TypeError, ValueError):
+        return "-"
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024:
+            return f"{int(n)} B" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.2f} TB"
+
+
+def _md_cell(s) -> str:
+    return str(s if s is not None else "").replace("|", "\\|").replace("\n", " ")
+
+
+def _verdict_label(v) -> str:
+    return {"new": "新增", "exists": "已存在", "uncertain": "待确认"}.get(v, str(v))
+
+
+def _season_span(works) -> str:
+    seasons = sorted({int(f.get("season") or 0) for f in works if f.get("season")})
+    if not seasons:
+        return "-"
+    label = f"S{seasons[0]:02d}" if len(seasons) == 1 else f"S{seasons[0]:02d}-S{seasons[-1]:02d}"
+    return f"{label} · {len(works)} 集"
+
+
+def plan_table(plan: dict, only=None) -> str:
+    """把「识别到的作品 + 即将执行的入库计划」渲染成 Markdown 表格。"""
+    works = list(plan.get("works") or [])
+    if only:
+        works = [w for w in works if w.get("key") in set(only)]
+    s = plan.get("summary") or {}
+    review = (plan.get("review") or {}).get("works") or {}
+    new_works = [w for w in works if w.get("verdict") == "new"]
+    confirmed = sum(1 for w in new_works if (review.get(w.get("key")) or {}).get("confirmed"))
+
+    lines = ["## 识别结果与入库计划", ""]
+    lines.append(f"- 数据源：`{plan.get('label') or plan.get('root')}`")
+    lines.append(
+        f"- 扫描：{s.get('files', 0)} 文件 / {s.get('videos', 0)} 视频 / {s.get('works', 0)} 作品；"
+        f"新增 {s.get('newWorks', 0)}、已存在 {s.get('existsWorks', 0)}、待确认 {s.get('uncertainWorks', 0)}"
+    )
+    lines.append(f"- 新增体积：{_human_size(s.get('newBytes', 0))}；已确认新增作品：{confirmed}/{len(new_works)}")
+    if only:
+        lines.append(f"- 本次只处理：{', '.join('`%s`' % k for k in only)}")
+    lines.append("")
+
+    lines.append("### 作品汇总")
+    lines.append("")
+    lines.append("| # | 结论 | 类型 | 标题 | 年份 | TMDB | 季/集 | 视频 | 伴随 | 体积 | 目标目录 | 备注 |")
+    lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for i, w in enumerate(works, 1):
+        files = w.get("files") or []
+        comps = w.get("companions") or []
+        lines.append(
+            "| %d | %s | %s | %s | %s | %s | %s | %d | %d | %s | `%s` | %s |"
+            % (
+                i,
+                _verdict_label(w.get("verdict")),
+                _md_cell(w.get("typeDir") or w.get("type") or "-"),
+                _md_cell(w.get("title") or "-"),
+                _md_cell(w.get("year") or "-"),
+                _md_cell(w.get("tmdbId") or "-"),
+                _md_cell(_season_span(files)),
+                len(files),
+                len(comps),
+                _human_size(w.get("bytes") or 0),
+                _md_cell(w.get("targetDir") or "-"),
+                _md_cell((w.get("reason") or "")[:40]),
+            )
+        )
+    if not works:
+        lines.append("| - | - | - | （没有识别到作品） | - | - | - | - | - | - | - | - |")
+    lines.append("")
+
+    details = [w for w in works if w.get("verdict") == "new"]
+    if details:
+        lines.append("### 文件明细（仅新增作品；已存在/待确认不写入）")
+        lines.append("")
+        for w in details:
+            lines.append(f"**{w.get('title')} ({w.get('year')}) · {w.get('key')}**")
+            lines.append("")
+            lines.append("| 源文件 | 目标文件 | 大小 |")
+            lines.append("|---|---|---|")
+            for f in w.get("files") or []:
+                lines.append(
+                    "| `%s` | `%s` | %s |"
+                    % (_md_cell(f.get("source")), _md_cell(f.get("target")), _human_size(f.get("size") or 0))
+                )
+            comps = w.get("companions") or []
+            if comps:
+                lines.append("")
+                lines.append("| 伴随文件 | 目标文件 |")
+                lines.append("|---|---|")
+                for f in comps:
+                    lines.append("| `%s` | `%s` |" % (_md_cell(f.get("source")), _md_cell(f.get("target"))))
+            lines.append("")
+
+    pending = [w for w in new_works if not (review.get(w.get("key")) or {}).get("confirmed")]
+    if not new_works:
+        lines.append("> 没有可写入的新增作品；待确认项请用 `confirm --work KEY --title 正确片名` 纠正后再看表。")
+    elif pending:
+        lines.append(f"> 还有 **{len(pending)}** 个新增作品未确认；确认前 `apply --apply` 会被拒绝。")
+    else:
+        lines.append("> 新增作品已全部确认，可以执行 `incoming apply --apply`。")
+    return "\n".join(lines)
+
+
 def cmd_incoming_analyze(args) -> int:
     if args.ds:
         src = source.CloudSource(args.ds)
@@ -125,15 +235,9 @@ def cmd_incoming_analyze(args) -> int:
     if args.json:
         print(json.dumps({"plan": str(out), "summary": plan["summary"]}, ensure_ascii=False))
     else:
-        s = plan["summary"]
-        print(f"扫描 {s['files']} 文件 / {s['videos']} 视频 / {s['works']} 作品；"
-              f"新增 {s['newWorks']}、已存在 {s['existsWorks']}、待确认 {s['uncertainWorks']}")
-        for w in plan["works"]:
-            flag = {"new": "+", "exists": "=", "uncertain": "?"}.get(w["verdict"], " ")
-            print(f"[{flag}] {w['typeDir']}/{w['title']} ({w['year']}) tmdb={w['tmdbId']} "
-                  f"files={len(w['files'])}+{len(w['companions'])}  {w['targetDir']}")
+        print(plan_table(plan))
         print(f"\n计划已写入：{out}")
-        print("下一步先确认作品信息：python mediactl.py incoming confirm --plan \"%s\" --all" % out)
+        print("下一步先把上表交给用户确认：python mediactl.py incoming confirm --plan \"%s\" --all" % out)
         print("（识别有误时用 --work <key> --title <正确片名> [--year 年份] 纠正）")
     return 0
 
@@ -179,6 +283,7 @@ def cmd_incoming_confirm(args) -> int:
         return 2
     if overrides != (plan.get("overrides") or {}):
         plan = _rebuild_plan(plan, overrides)
+    print(plan_table(plan))
     review = plan.setdefault("review", {"works": {}})
     works_review = review.setdefault("works", {})
     if args.all:
@@ -251,6 +356,7 @@ def sync_after_apply(plan, moved_pairs) -> None:
 
 def cmd_incoming_apply(args) -> int:
     plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+    print(plan_table(plan, args.only))
     if args.apply:
         works_review = (plan.get("review") or {}).get("works") or {}
         pending = [w["key"] for w in plan["works"] if w["verdict"] == "new"
@@ -261,6 +367,11 @@ def cmd_incoming_apply(args) -> int:
             print(f'  python mediactl.py incoming confirm --plan "{args.plan}" --all', file=sys.stderr)
             print("识别有误时：--work <key> --title <正确片名> [--year 年份]", file=sys.stderr)
             return 2
+    selected = [w for w in plan["works"] if w.get("verdict") == "new"
+                and (not args.only or w["key"] in args.only)]
+    if not selected:
+        print("\n没有可执行的新增作品（已存在/待确认不会写入）。", file=sys.stderr)
+        return 2
     if plan.get("ds"):
         src = source.CloudSource(plan["ds"])
         root: Path | None = None
@@ -268,6 +379,7 @@ def cmd_incoming_apply(args) -> int:
         src = source.LocalSource(str(Path(plan["root"]).resolve()))
         root = Path(plan["root"]).resolve()
     dry = not args.apply
+    print("\n立即执行（--apply）的移动与隔离：" if not dry else "\n预演（不写入）的移动与隔离：")
     moved = failed = 0
     failures = []
     moved_pairs = []

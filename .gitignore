@@ -1,4 +1,4 @@
-﻿# Local / transient
+# Local / transient
 .tmp/
 tools/
 media-organizer-webui/
@@ -13,6 +13,9 @@ deploy/mfetch/__pycache__/
 secrets*.json
 *.log
 *.jsonl
+
+# Build artifacts
+*.zip
 
 # OS/editor
 .DS_Store
