@@ -175,5 +175,84 @@ class IncomingTest(unittest.TestCase):
         self.assertEqual(seen, ["正确片名"])
 
 
+class TmdbStructureTest(unittest.TestCase):
+    """季号/集号必须按 TMDB 的结构来（用户 2026-11-28 拍板的硬性规则）。"""
+
+    WORK = "Incoming/Anime/Y 药屋少女的呢喃 1-3季"
+
+    def _verify(self, media_type, title, original, year):
+        return {"verified": True, "tmdb_id": 220542, "localized_title": "药屋少女的呢喃",
+                "original_title": "薬屋のひとりごと", "release_year": "2023"}
+
+    def _show_seasons(self, show_id):
+        # TMDB 只有一季 60 集：三季 cours 全在 Season 01
+        return [{"season_number": 0, "episode_count": 58}, {"season_number": 1, "episode_count": 60}]
+
+    def _season_eps(self, show_id, season):
+        if season == 0:
+            return [{"episode_number": n} for n in range(1, 59)]
+        if season == 1:
+            return [{"episode_number": n} for n in range(1, 61)]
+        return []
+
+    def test_abs_episode_covers_group_namings(self):
+        cases = {
+            "31.mp4": 31,
+            "[Nekomoe kissaten][Kusuriya no Hitorigoto][54][1080p][JPSC].mp4": 54,
+            "[Nekomoe&LoliHouse] Kusuriya no Hitorigoto - 53 [WebRip 1080p].mkv": 53,
+            "[BeanSub][Kusuriya no Hitorigoto S3][03_51][CHS][1080P].mp4": 51,
+            "[Studio GreenTea] Kusuriya no Hitorigoto [53][WebRip].mp4": 53,
+            "The.Apothecary.Diaries.S03E07.1080p.NF.WEB-DL.mkv": None,
+        }
+        for name, want in cases.items():
+            self.assertEqual(incoming.abs_episode(name), want, name)
+        self.assertEqual(incoming.inner_episode("The.Apothecary.Diaries.S03E07.1080p.NF.mkv"), 7)
+
+    def test_version_group_is_deepest_source_dir(self):
+        self.assertEqual(incoming.version_group(["W", "03 第三季（2026）", "31.mp4"]), "")
+        self.assertEqual(
+            incoming.version_group(["W", "03 第三季（2026）", "[喵萌奶茶屋][1080p]", "[喵萌&LoliHouse]", "49.mkv"]),
+            "[喵萌&LoliHouse]")
+
+    def test_collection_follows_tmdb_single_season(self):
+        entries = [
+            entry(f"{self.WORK}/01 第一季（2023）/01.mp4"),
+            entry(f"{self.WORK}/02 第二季（2025）/25.mp4"),
+            entry(f"{self.WORK}/03 第三季（2026）/[喵萌奶茶屋][1080p]（07）/[Nekomoe][Kusuriya][49][1080p].mp4"),
+            entry(f"{self.WORK}/03 第三季（2026）/[豌豆字幕组]（09）/[BeanSub][Kusuriya S3][01_49][CHS].mp4"),
+        ]
+        result = incoming.analyze_entries(
+            entries, self._verify, today=date(2026, 11, 28),
+            season_episodes=self._season_eps, show_seasons=self._show_seasons)
+        files = result["works"][0]["files"]
+        # 全部落 Season 01，集号用绝对号（TMDB 的结构里没有 Season 02/03）
+        self.assertEqual({f["season"] for f in files}, {1})
+        self.assertEqual(sorted(f["episode"] for f in files), [1, 25, 49, 49])
+        self.assertTrue(all("/Season 01/" in f["target"] for f in files))
+
+    def test_prefer_chain_keeps_one_version_and_junks_rest(self):
+        entries = [
+            entry(f"{self.WORK}/03 第三季（2026）/[喵萌奶茶屋][1080p]（07）/[Nekomoe][Kusuriya][49][1080p].mp4"),
+            entry(f"{self.WORK}/03 第三季（2026）/[喵萌奶茶屋][1080p]（07）/[Nekomoe][Kusuriya][50][1080p].mp4"),
+            entry(f"{self.WORK}/03 第三季（2026）/[喵萌奶茶屋&LoliHouse]/[Nekomoe&LoliHouse] - 49 [WebRip].mkv"),
+            entry(f"{self.WORK}/03 第三季（2026）/[豌豆字幕组]（09）/[BeanSub][Kusuriya S3][02_50][CHS].mp4"),
+            entry(f"{self.WORK}/03 第三季（2026）/[豌豆字幕组]（09）/[BeanSub][Kusuriya S3][03_51][CHS].mp4"),
+        ]
+        result = incoming.analyze_entries(
+            entries, self._verify, today=date(2026, 11, 28),
+            season_episodes=self._season_eps, show_seasons=self._show_seasons,
+            prefer_group="[喵萌奶茶屋][1080p],豌豆")
+        files = result["works"][0]["files"]
+        kept = sorted(f["episode"] for f in files if not f.get("junk"))
+        junked = sorted(f["episode"] for f in files if f.get("junk"))
+        # 49/50 有喵萌 → 留喵萌；51 没有喵萌 → 回落到豌豆
+        self.assertEqual(kept, [49, 50, 51])
+        self.assertEqual(junked, [49, 50])
+        for f in files:
+            if f.get("junk"):
+                self.assertTrue(f["target"].startswith("_junk/"), f["target"])
+                self.assertFalse(f["renamed"])
+
+
 if __name__ == "__main__":
     unittest.main()

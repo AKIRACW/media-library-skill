@@ -14,6 +14,15 @@ secrets*.json
 *.log
 *.jsonl
 
+# Analyze plans & local reports (regenerated per run)
+plan-*.json
+media-library-skill/plan-*.json
+baseline*.txt
+empty_dirs_report.txt
+.state-test/
+.tmptest/
+.workbuddy/
+
 # Build artifacts
 *.zip
 

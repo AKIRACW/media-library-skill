@@ -32,6 +32,15 @@ def _norm(rel: str) -> str:
     return rel
 
 
+# 云端类型 → (LitePan driver_type 集合, 账号名关键字)。
+# 百度网盘在 LitePan 里的 driver_type 实测为 baidu_open（2026-11-28 AZBD 账号）。
+CLOUD_ACCOUNTS = {
+    "115": ({"115_open", "115"}, ("115",)),
+    "quark": ({"quark"}, ("夸克", "quark")),
+    "baidu": ({"baidu_open", "baidu", "bdpan"}, ("百度", "baidu", "bd")),
+}
+
+
 class LocalSource:
     kind = "local"
 
@@ -211,13 +220,14 @@ class CloudSource:
         d = self.lp.get("/api/admin/accounts")
         if not d.get("success"):
             raise SourceError(f"取账号失败：{d.get('message')}")
-        want = {"115": ("115_open", "115"), "quark": ("quark", "夸克")}.get(self.kind)
+        want = CLOUD_ACCOUNTS.get(self.kind)
         if not want:
             raise SourceError(f"未知云端类型：{self.kind}")
+        drivers, aliases = want
         for acc in d.get("data") or []:
             dtype = str(acc.get("driver_type") or "").lower()
             name = str(acc.get("name") or "")
-            if dtype == want[0] or want[1].lower() in name.lower():
+            if dtype in drivers or any(a.lower() in name.lower() for a in aliases):
                 self._account = int(acc["id"])
                 return self._account
         raise SourceError(f"没有可用的 {self.kind} 账号")
@@ -230,6 +240,14 @@ class CloudSource:
         media = [i for i in root if i.get("is_dir") and str(i.get("name", "")).lower() in ("media", "media库")]
         self._media_fid = str(media[0]["id"]) if media else ""
         return self._media_fid
+
+    def _is_root_item(self, item) -> bool:
+        """百度网盘返回的是路径式 fid（/Media/Incoming）：没有 name 时用路径末段判断是否顶层媒体库。"""
+        name = str(item.get("name") or "").strip()
+        if name:
+            return True
+        raw = str(item.get("id") or "").replace("\\", "/").rstrip("/")
+        return posixpath.basename(raw).lower() in ("media", "media库")
 
     def _resolve(self, rel: str) -> str:
         aid = self._pick_account()
@@ -352,8 +370,16 @@ class CloudSource:
         name = posixpath.basename(src)
         want = posixpath.basename(dst)
         if name != want:
+            # 百度/115 的部分驱动用「路径」当 file_id，移动后旧 id 立刻失效（百度报 12 未知错误），
+            # 必须按移动后的新路径重新取 id 再改名。
+            moved = f"{parent}/{name}" if parent else name
+            new_fid = src_fid
+            try:
+                new_fid = self._fid(moved)
+            except Exception:
+                new_fid = src_fid
             d = self.lp._req("PUT", "/api/files/rename",
-                             body={"account_id": aid, "file_id": src_fid, "new_name": want})
+                             body={"account_id": aid, "file_id": new_fid, "new_name": want})
             if not d.get("success"):
                 raise SourceError(f"移动后改名失败 {dst_rel}：{d.get('message')}")
         time.sleep(0.6)
@@ -379,15 +405,21 @@ class CloudSource:
             raise SourceError(f"改名失败 {rel} -> {new_name}：{d.get('message')}")
 
     def remove_dir(self, rel: str) -> bool:
-        aid = self._pick_account()
+        """空目录**不删除**：整体挪到 `_junk/<原路径>` 保留结构（用户 2026-11-29 定规）。
+
+        云端删除接口在 115 上本来也常失败（`990003 操作失败`），统一改成搬运既稳妥又可回滚。"""
         items = self.list_dir(rel)
         if items:
             return False
-        d = self.lp._req("DELETE", "/api/files/delete",
-                         body={"account_id": aid, "file_ids": [self._fid(rel)]})
-        return bool(d.get("success"))
+        path = str(rel).replace("\\", "/").strip("/")
+        junk = "_junk/" + path
+        if self.exists(junk):
+            return False
+        self.move(path, junk)
+        return True
 
     def cleanup_empty_parents(self, rel: str, stop_at: str = "Incoming") -> list[str]:
+        """把搬空后的父目录收进 `_junk/`（不是删除，可回滚）。"""
         removed = []
         stop = stop_at
         cur = posixpath.dirname(str(rel).replace("\\", "/").strip("/"))
@@ -396,7 +428,7 @@ class CloudSource:
                 if not self.remove_dir(cur):
                     break
             except SourceNotFound:
-                # 多个文件共享同一父目录时，前一个已经删掉了；继续往上收
+                # 多个文件共享同一父目录时，前一个已经搬走了；继续往上收
                 cur = posixpath.dirname(cur)
                 continue
             removed.append(cur)

@@ -1748,11 +1748,10 @@ def sweep_junk(lp, task, start_fid, start_label="", dry=False, max_depth=3, max_
 
 
 def _delete_files(lp, account_id, ids):
-    """删除（115 侧进回收站），返回是否成功。"""
-    if not ids:
-        return True
-    d = lp._req("DELETE", "/api/files/delete", body={"account_id": account_id, "file_ids": ids})
-    return bool(d.get("success"))
+    """【已停用】网盘一律不删除（用户 2026-11-29 定规），垃圾只挪进 _junk。
+
+    保留函数只为兼容旧调用方；不要再在任何流程里启用它。"""
+    raise RuntimeError("网盘禁止删除：请改用 move_junk 挪到 _junk")
 
 
 def _rename(lp, account_id, file_id, new_name):
@@ -1784,6 +1783,10 @@ def cmd_fix(args):
     tmdb_arg = re.sub(r"\D", "", opt("--tmdb"))
     to_task = opt("--to-task").strip()
     delete_junk = "--delete-junk" in args
+    if delete_junk:
+        # 用户 2026-11-29 定规：网盘一律不删除，垃圾文件只能挪进 _junk。
+        warn("--delete-junk 已废弃：网盘不做删除操作，垃圾文件改为移动到 _junk/")
+        delete_junk = False
     dry = "--dry-run" in args
 
     lp = LitePan()
@@ -1900,15 +1903,11 @@ def cmd_fix(args):
     if junk:
         names = [j["name"] for j in junk]
         keep = "--keep-junk" in args
+        # 网盘永不删除（用户 2026-11-29 定规）：只有「保留原样」和「挪进 _junk」两种处理。
         actions.append({"op": "junk", "names": names, "count": len(junk),
-                        "mode": "delete" if delete_junk else ("keep" if keep else "move")})
+                        "mode": "keep" if keep else "move"})
         if keep:
             info("保留 %d 个非视频/广告文件：%s" % (len(junk), "、".join(names[:4])))
-        elif delete_junk:
-            if not dry and _delete_files(lp, task["account_id"], [j["id"] for j in junk]):
-                ok("已删垃圾文件 %d 个（进回收站可恢复）：%s" % (len(junk), "、".join(names[:3])))
-            elif not dry:
-                warn("垃圾文件删除失败，保留原样")
         else:
             n = move_junk(lp, task, new_name or old_name, junk, dry=dry)
             if n and not dry:

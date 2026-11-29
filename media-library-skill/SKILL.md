@@ -31,9 +31,12 @@ python mediactl.py doctor --deep
 # 本地 / UNC：分析 Incoming，生成计划
 python mediactl.py incoming analyze --root "\\\\NAS\\media" --out plan.json
 
-# 云端：只读分析 115 / 夸克 的 Incoming
+# 云端：只读分析 115 / 夸克 / 百度 的 Incoming
 python mediactl.py incoming analyze --ds 115  --out plan-115.json
 python mediactl.py incoming analyze --ds quark --out plan-quark.json
+python mediactl.py incoming analyze --ds baidu --out plan-baidu.json
+# 同集多版本（字幕组）时按优先级链留一个，其余进 _junk（可逗号分隔多级，按顺序回落）：
+python mediactl.py incoming analyze --ds baidu --prefer-group "[喵萌奶茶屋][1080p],豌豆" --out plan-baidu.json
 
 # 先生成计划，再把识别出的作品信息交给用户确认（不能跳过）
 python mediactl.py incoming confirm --plan plan.json --all
@@ -66,6 +69,93 @@ python mediactl.py verify 275176 --expect S00:44,S01:20 --wait 120
 - `MEDIA_CONSOLE_HOME`：计划/日志根目录（默认 `~/.media-console`）。沙箱里可指到工作区子目录规避只读限制。
 - `MEDIA_STATE_DIR`：mfetch 状态快照目录（默认 `deploy/mfetch/state`）。日志/状态写失败会降级告警，不中断入库或同步。
 - `PYTHONIOENCODING=utf-8`：GBK 终端下避免打印 `✓`/中文崩溃（mediactl 已在 import 时重配 stdout/stderr，通常无需手动设）。
+
+## 硬性规则：季号与集号一律以 TMDB 的结构为准（2026-11-28 用户拍板）
+
+**这条不可用字幕组自己的季/集编号替代，也不按「第一季/第二季」目录名想当然拆季。** 用户原话：*「分季和集数按TMDB的结构，这个规则固化到skill里面」*。
+
+- 落盘前先读 `tmdb.details('tv', id, cred)['seasons']`，拿到 TMDB 真实的季列表与集数；季号、集号都照它来。
+- 有多季合集时（`multi`）的判定顺序（`incoming.analyze_entries` 已实现，`show_seasons` 回调由 mediactl 注入）：
+  1. 文件集号落在这个季子目录对应季的 TMDB 集表里 → 用 `(该季, 该集号)`；
+  2. 否则在 TMDB 所有季里找包含该集号的季 → 用它（典型：TMDB 把三季 60 集全放 `Season 01`，于是源文件的 49–57 就是 `S01E49–E57`，**不建 Season 02/03**）；
+  3. 都没有 → 按 TMDB 前序季的集数折算成季内集号；再不行才退回字幕组自己的季内号。
+- 因此**目标目录可能只有一个 `Season 01`**，这是正确结果，不要为了「看起来分季」而拆目录。反之若 TMDB 确实拆了季，就必须跟着拆。
+- 集号提取统一用 `incoming.abs_episode()`（`31.mp4` / `[54]` / `- 53` / `03_51` / `S03E07` 五种命名都覆盖），不要手写正则。
+- 写盘前把「TMDB 季数/集数 vs 计划里的季集」写进确认表交给用户，明确说明为什么是这些季和集号。
+
+## 同集多版本（字幕组）取舍
+
+- 用 `--prefer-group` 传优先级链（逗号分隔）：每个 `(季, 集)` 只留优先级最高的一个版本，其余标 `junk` 并移到 `_junk/<原 Incoming 路径>`（保留原结构，可整体回滚）。
+- 首选组缺该集时自动回落到链上的下一组（例：喵萌只有 49–55，56/57 落到豌豆）。
+- 落选版本自带的字幕（含其子目录）跟随进 `_junk`，不要在 Incoming 里留孤儿字幕。
+- 计划里的 junk 条目 `target` 就是 `_junk/...` 本身，确认表直接用，不要再换算。
+
+## 演唱会归档（规范第九章，2026-11-29 115 整批实做）
+
+演唱会**不查 TMDB、不写 TMDB ID**（规范 9.1：没有对应条目时不得伪造）。落点为
+`Concerts/[<艺人>/]<演出名 (年份)>/<原文件名>`，文件名保持原样（多碟 `Disc1/Disc2` 撞名风险高，不要改名）。
+
+- `infer_type()` 已支持中文别名：`演唱会|音乐会|演奏会|交响音乐会` → `concert`（此前只匹配英文目录名，导致整批被当成 movie）。
+- `parse_concert(rel_parts, file_name, fallback_title, fallback_year)` 负责拆分艺人/演出名/年份：
+  - `CONCERT_TYPE_DIRS`（演唱会/音乐会/concerts/live…）与 `CONCERT_CATEGORY_DIRS`（精选/华语/欧美/精华/合集…）**都不算艺人层**，要先剔除；
+  - 艺人层只在**明确**时采用：上一级是纯艺人名（短、无演出关键词/发行词/年份）或形如 `<艺人>演唱会`；路径里没有艺人信息就**不建艺人层**，直接 `Concerts/<演出名 (年份)>/`；
+  - 演出名优先取最深的目录名（含演唱会/Live/Tour 等词时），否则从文件名清洗；年份从演出名或路径里取，取完把年份、空括号、技术词（Blu-ray/4K/UHD/Disc）清掉。
+- **分组 key 必须带每文件解析指纹**（`incoming.py` 约 660 行）：
+  `key = "concert:<目录>|<艺人>/<演出名>|<年份>"`。只按目录分组会把「精选」根下散落的几十个不同演出并成一个作品，
+  全部套用第一个文件的目标目录（115 实际踩过：38 个互不相关的 ISO 被塞进欧洲歌唱大赛目录，1.11 TB 错位）。
+- 确认表要把「艺人/演出名/年份」三列都列出来给用户看，演唱会没有 TMDB 兜底，命名错只能靠人工发现。
+
+## 硬性规则：网盘一律不删除，垃圾与空目录都挪进 `_junk/`（2026-11-29 用户定规）
+
+用户原话：*「网盘都不要进行删除操作，把空目录和垃圾文件都移动到junk下面，记住」*。115 / 夸克 / 百度 **任何数据源都不做删除**，包括删空目录、删广告图、删字幕、清理旧版本。
+
+- 垃圾文件（广告图/说明文档/样本）：挪到 `_junk/<原 Incoming 路径>`，保留原目录结构，可整体回滚。
+- 空目录：同样整体挪走，**不要**调 `DELETE /api/files/delete`（115 上本来也常报 `990003 操作失败`）。`CloudSource.remove_dir()` 已改为「空目录就搬到 `_junk/`」，`cleanup_empty_parents()` 因此也只是搬运。
+  - 实际搬运时目标用 **`_junk/_empty/<原路径>`**，不要用 `_junk/<原路径>`：后者常与之前隔离同类垃圾时建的同名目录相撞（例如 `_junk/Incoming/<作品>` 里已躺着广告图），搬进去会变成嵌套或覆盖。
+  - 空目录要**自底向上、多轮**搬：一次 `list_dir` 只认当层为空才算空，子目录搬走后父目录才变空；`115` 的 `list_dir` 默认走 30 分钟缓存，判断「还空不空」必须带 `force_refresh=true`，否则复读会显示「没动」。
+  - 别用 `source.CloudSource.walk/list_dir` 做这件事（每层都 `force_refresh=true`，115 上极慢、会假死）；直接最小 API：`GET /api/files/list{account_id,parent_id[,force_refresh]}` → `POST /api/files/move{account_id,file_ids,target_parent_id}`。
+- 代码闸门：`deploy/mfetch/mfetch.py` 的 `--delete-junk` 已废弃（传了也只告警并降级为搬运）；`_delete_files()` 已停用，调用会直接抛错。新增清理逻辑时**不要**再接删除接口。
+- 需要在库内腾空间/下架内容时，先问用户：默认动作也是「挪进 `_junk/`」，不是删。
+
+## 已知坑（命名解析，2026-11-29 实踩）
+
+- **SxxExx 前面紧贴汉字**：`绝命毒师S05E01.mkv` 这类中文剧集命名，旧的 `EP_RE` 要求 `S` 前必须是 ASCII 分隔符，整批被判「无集号」→ 类型落成 `movie`、季集全空。现改为 `(?<![A-Za-z0-9])S(\d{1,2})[.\s_-]?E(\d{1,3})(?![A-Za-z0-9])`（`rules.py` 的 `EP_RE`）。
+- **季号不在目录开头**：`绝命毒师 第五季 更多请关注公众号【浪漫的西红柿】`、`风骚律师 第六季【微信公众号：…】` 这类「剧名 + 第 N 季 + 广告尾巴」的目录，旧实现要求「第N季」在开头，导致季号取不到。现 `season_from_subdir()` 先按开头匹配，失败再用 `_SUB_SEASON_ANY_RE` 在任意位置找「第N季」（只认「第N季」，不会把作品根的「1-5季全」误判成某一季）。
+- **多季合集里夹着剧场版/番外**：`美剧【绝命毒师】1-5季全/绝命毒师续命之徒/El.Camino…mkv` 没有集号，旧的 `is_series` 只看「根目录是多季合集」就把它并进剧集，还会用它的类型把整个作品带成 `movie`。现要求 `multi_season and ep_like`（有集号/季内号）才算剧集，剧场版会独立成一个 movie 作品。
+- **`mediactl.py sync` 不转发未知参数**：`--allow-new-scope` 只存在于 `mfetch.py`，经 mediactl 会报 `unrecognized arguments`。新范围首次同步要直接调 `python ../deploy/mfetch/mfetch.py sync <task> --under "<作品目录>" --allow-noop --allow-new-scope`（先 `--save-only` 建基线也行）。
+
+## 已知坑（云盘驱动）
+
+- **路径当 id 的驱动**：百度（baidu_open）的文件 id 就是路径字符串（`/Media/…/01.mp4`）。移动后旧 id 立即失效，此时若还用旧 id 调 `/api/files/rename` 会报「百度 API 错误(12)：未知错误」。`source.CloudSource.move()` 已改为移动后按新路径重新取 id 再改名（2026-11-28 修复）；同类驱动（115 等）也走这条更稳的路径。
+- 移动后改名是**两步**：先 `/api/files/move` 到目标目录（保留原名），再 `/api/files/rename`。失败时文件已在目标目录但名字未改，需要按「新路径 + 原文件名」补一次改名，不要以为移动失败而重跑整个 apply（源已不在，会报 SourceNotFound）。
+- 回读核验要看**目标目录里的真实文件名**，不能只看 apply 的 JSON：`moved` 计数以改名成功为准，改名失败会记为 `failed`。
+- **apply 会在超长中文标点路径上挂死**（115 实测两次，都在含 `《》．` + 双空格 + 200+ 字符的作品上）：进程 CPU 近乎为 0、十几分钟无进展，但同一文件用 `src.move()` 脚本调用瞬间成功。处置：`job_kill` 掉 apply，按计划的 `source`/`target` 写脚本直接 `src.exists` + `src.move` 收尾，再回读核验；不要傻等，也不要整个 apply 重跑（源已部分不在，会报 SourceNotFound）。
+- **`src.exists()` 不可靠**：115 驱动在刚移动完的文件上会返回 False（索引延迟）。判断「还剩多少没做完」要用 `list_dir` 实际列目录，不要用 exists 统计，否则会误判 pending 数量。
+- **115 删除空目录会失败**：`DELETE /api/files/delete` 对目录返回 `{"success": false, "message": "115 API 错误(990003)：操作失败。"}`（百度同接口正常）。**不过按 2026-11-29 定规，任何网盘都不再走删除**：空目录一律 `remove_dir()` → 挪到 `_junk/<原路径>`。
+- 云端 `analyze --root` 只接受本地路径，想只分析某个子目录（如只处理 `Incoming/演唱会`）没有现成参数；可以先全量 analyze，再按 `works[*].files[*].source` 前缀裁剪出子计划（`plan["works"]` 里所有作品置 `confirmed=True` 并重算 `summary`），交给 `apply` 用。
+
+## 让 Jellyfin 收录新数据源（以百度为例，2026-11-28 实做）
+
+云端入库只是把文件搬进网盘媒体目录；要在 Jellyfin 里看到，还差三步：
+
+1. **LitePan STRM 任务**：每个「数据源 × 分组」一个任务，`POST /api/admin/strm/tasks`，
+   关键字段 `account_id`、`parent_id`（如 `/Media/Anime`）、`output_folder`（如 `anime@baidu`）、
+   `group_dir`（如 `anime`）、`recursive=true`、`scan_mode=incremental_update`、`status=active`。
+   触发扫描只能 `POST /api/admin/strm/tasks/{id}/run`，`/scan`、`/strm/scan` 都是 404。
+   产物落在 NAS 的 `/media/strm/<group_dir>/<output_folder>/`，Jellyfin 容器内即 `/strm/<group_dir>/<output_folder>`。
+2. **刮削**：`mfetch.py sync <task> --under "<作品目录>" --allow-noop`（扫描 + 刮削 + 刷库）。
+   `--allow-noop` 用于扫描计数为 0 但刮削仍有活的情况，否则会被当成空转退出。
+3. **Jellyfin 库路径**：`POST /Library/VirtualFolders/Paths?refreshLibrary=false`，
+   body `{"Name":"动画","PathInfo":{"Path":"/strm/anime/anime@baidu"}}` → 204。
+   路径目录必须**已经存在**，否则 404 `Error processing request.`；目录不存在时先在 NAS 侧
+   `POST /api/files/create-folder {account_id,parent_id,name}` 建好（LitePan 只有在生成首批文件时才自建）。
+4. **扫描**：`POST /ScheduledTasks/Running/{taskId}`（任务名「扫描媒体库」）。
+   **坑**：`/Library/Refresh` 触发的扫描可能被别的任务/客户端打断，`LastExecutionResult.Status` 会停在
+   `Cancelled`、进度卡在 60% 左右，此时新路径永远不入库；要显式启动「扫描媒体库」任务并等它 `Completed`。
+   strm 库很大，一次全库扫描 3–10 分钟属于正常，别看计数没变就重复触发。
+
+核验：`GET /Shows/{seriesId}/Episodes` 应为实际集数，`Path` 指向 `/strm/<group>/<…>.strm`；
+再取 `.strm` 内容里的播放 URL 做一次 `Range: bytes=0-1023` 探测，期望 `206 video/mp4`（LitePan 会跳转网盘）。
 
 ## 自动化增强（2026-11-28）
 

@@ -69,7 +69,9 @@ SUPPORTED_LANGS = {"zh-CN", "zh-TW", "en", "ja", "ko", "fr", "de"}
 FORBIDDEN_RE = re.compile(r'[\\/:*?"<>|]')
 
 EP_SOURCE = r"S(\d{1,2})[ ._-]?E(\d{1,3})(?:[ ._-]?(?:-|E)(\d{1,3}))?"
-EP_RE = re.compile(r"(?:^|[.\s_\-])" + EP_SOURCE + r"(?:[.\s_\-]|$)", re.I)
+# 前缀边界不能只认 ASCII 分隔符：中文剧集常写「绝命毒师S05E01.mkv」（S 前面紧贴汉字），
+# 旧写法 `(?:^|[.\s_\-])` 会把这类文件判成「无集号」，整个剧集被当成电影（2026-11-29 实踩）。
+EP_RE = re.compile(r"(?<![A-Za-z0-9])" + EP_SOURCE + r"(?![A-Za-z0-9])", re.I)
 SEASON_DIR_RE = re.compile(r"^Season\s*(\d{1,2})$", re.I)
 
 # ---------------------------------------------------------------- 基础工具

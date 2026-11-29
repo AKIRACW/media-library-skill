@@ -209,13 +209,14 @@ def plan_table(plan: dict, only=None) -> str:
 
 
 def cmd_incoming_analyze(args) -> int:
+    prefer = getattr(args, "prefer_group", None) or ""
     if args.ds:
         src = source.CloudSource(args.ds)
-        root = f"{args.ds}:/MEDIA"
+        root = f"{args.ds}:/Media" if args.ds != "115" else f"{args.ds}:/MEDIA"
         label = f"{args.ds} 云端"
     else:
         if not args.root:
-            print("本地分析需要 --root；云端分析用 --ds 115|quark", file=sys.stderr)
+            print("本地分析需要 --root；云端分析用 --ds 115|quark|baidu", file=sys.stderr)
             return 2
         root = str(Path(args.root).resolve())
         src = source.LocalSource(root)
@@ -234,9 +235,13 @@ def cmd_incoming_analyze(args) -> int:
     def season_episodes(show_id, season):
         return tmdb.season_details(show_id, season, cred).get("episodes") or []
 
-    plan = incoming.analyze_entries(entries, verify, library, season_episodes=season_episodes)
+    def show_seasons(show_id):
+        return (tmdb.details("tv", show_id, cred) or {}).get("seasons") or []
+
+    plan = incoming.analyze_entries(entries, verify, library, season_episodes=season_episodes,
+                                    prefer_group=prefer, show_seasons=show_seasons)
     plan.update({"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "root": root,
-                 "ds": args.ds or "", "label": label,
+                 "ds": args.ds or "", "label": label, "preferGroup": prefer,
                  "entries": entries, "overrides": {}, "review": {"works": {}}})
     out = Path(args.out) if args.out else home_dir() / "plans" / f"incoming-{time.strftime('%Y%m%d-%H%M%S')}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -271,10 +276,16 @@ def _rebuild_plan(plan: dict, overrides: dict) -> dict:
     def season_episodes(show_id, season):
         return tmdb.season_details(show_id, season, cred).get("episodes") or []
 
+    def show_seasons(show_id):
+        return (tmdb.details("tv", show_id, cred) or {}).get("seasons") or []
+
     newp = incoming.analyze_entries(entries, verify, library,
-                                    season_episodes=season_episodes, overrides=overrides)
+                                    season_episodes=season_episodes, overrides=overrides,
+                                    prefer_group=plan.get("preferGroup") or "",
+                                    show_seasons=show_seasons)
     newp.update({"at": plan.get("at"), "root": plan.get("root"), "ds": plan.get("ds", ""),
-                 "label": plan.get("label", ""), "entries": entries, "overrides": overrides,
+                 "label": plan.get("label", ""), "preferGroup": plan.get("preferGroup", ""),
+                 "entries": entries, "overrides": overrides,
                  "review": {"works": dict((plan.get("review") or {}).get("works") or {})}})
     return newp
 
@@ -363,6 +374,17 @@ def quarantine_candidates(src, all_files, planned_sources):
     return out
 
 
+JUNK_ROOT = "_junk"
+
+
+def junk_target(rel: str) -> str:
+    """Incoming 下的相对路径 → _junk/Incoming/...，保留来源结构便于整体回滚。"""
+    rel = str(rel).replace("\\", "/").lstrip("/")
+    if rel.startswith("Incoming/"):
+        return f"{JUNK_ROOT}/{rel}"
+    return f"{JUNK_ROOT}/Incoming/{rel}"
+
+
 def sync_after_apply(plan, moved_pairs) -> None:
     """入库后自动扫 strm + LitePan 刮削 + 刷 Jellyfin，避免漏掉刮削这一步。"""
     ds = plan.get("ds") or ""
@@ -416,11 +438,27 @@ def cmd_incoming_apply(args) -> int:
     failures = []
     moved_pairs = []
     quarantine = []
+    junk_list = []
     for w in plan["works"]:
         if w["verdict"] != "new" or (args.only and w["key"] not in args.only):
             continue
         for f in list(w["files"]) + list(w["companions"]):
             s_rel, t_rel = f["source"], f["target"]
+            if f.get("junk"):
+                # 同集多版本里落选的版本：不进库，进 _junk 保留原结构
+                j_rel = junk_target(s_rel)
+                if dry:
+                    print(f"预演隔离：{s_rel} -> {j_rel}")
+                else:
+                    try:
+                        src.move(s_rel, j_rel)
+                    except Exception as e:
+                        failed += 1
+                        failures.append({"source": s_rel, "target": j_rel, "error": str(e)})
+                        continue
+                junk_list.append({"source": s_rel, "target": j_rel,
+                                  "reason": f.get("junkReason") or "落选版本"})
+                continue
             try:
                 if dry:
                     print(f"预演：{s_rel} -> {t_rel}")
@@ -454,7 +492,7 @@ def cmd_incoming_apply(args) -> int:
                 continue
         quarantine.append({"source": f["rel"], "target": q})
 
-    # 回收空目录（不删 Incoming 根）
+    # 回收空目录：不删除，整体挪到 _junk/ 下保留原结构（Incoming 根不动）
     cleaned = []
     if not dry and moved:
         for s_rel, _ in moved_pairs:
@@ -474,8 +512,8 @@ def cmd_incoming_apply(args) -> int:
     result = {
         "at": time.strftime("%Y-%m-%dT%H:%M:%S"), "root": plan.get("root"), "ds": plan.get("ds", ""), "dryRun": dry,
         "planned": len(moved_pairs), "moved": moved, "failed": failed,
-        "verified": verified, "quarantined": len(quarantine), "cleaned": len(cleaned),
-        "failures": failures[:100], "cleanedDirs": cleaned[:100],
+        "verified": verified, "quarantined": len(quarantine) + len(junk_list), "cleaned": len(cleaned),
+        "junk": junk_list[:200], "failures": failures[:100], "cleanedDirs": cleaned[:100],
     }
     if not dry:
         log = home_dir() / "logs" / "incoming.jsonl"
@@ -633,9 +671,11 @@ def main(argv=None) -> int:
     isub = inc.add_subparsers(dest="sub", required=True)
     a = isub.add_parser("analyze")
     a.add_argument("--root", default="")
-    a.add_argument("--ds", choices=["115", "quark"], default="")
+    a.add_argument("--ds", choices=["115", "quark", "baidu"], default="")
     a.add_argument("--max-files", type=int, default=6000)
     a.add_argument("--out", default="")
+    a.add_argument("--prefer-group", default="",
+                   help="同一集有多个字幕组版本时优先入库的来源（子串匹配，如 豌豆 / 喵萌）；未指定的版本进 _junk")
     a.add_argument("--json", action="store_true")
     a.set_defaults(fn=cmd_incoming_analyze)
 
