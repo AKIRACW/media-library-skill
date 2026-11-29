@@ -345,11 +345,18 @@ def _safe_join(root: Path, rel: str) -> Path:
     return p
 
 
-TASK_BY_TYPE = {
-    "TV Shows": "tv", "Movies": "movie", "Anime": "anime",
-    "Variety Shows": "variety", "Concerts": "concerts", "Documentary": "documentary",
+# 媒体库目录 → LitePan strm 任务组。目录名从 incoming.TYPE_DIR 派生，任务组名在此声明，
+# 避免「目录表」和「任务表」各写一份后漂移（2026-11-29 收敛）。
+STRM_GROUPS = {
+    "movie": "movie", "tv": "tv", "anime": "anime",
+    "variety": "variety", "concert": "concerts", "documentary": "documentary",
 }
-DS_TAG = {"quark": "qk", "115": "115", "nas": "nas"}
+# Kids 在 LitePan 侧没有 kids@* 任务：文件会正常入库，但不会自动扫描/刮削。
+# 这里显式列出并在挪动后提示，不再像以前那样静默跳过。
+NO_STRM_TYPES = {"kids"}
+TASK_BY_TYPE = {incoming.TYPE_DIR[t]: g for t, g in STRM_GROUPS.items()}
+# 数据源 → strm 任务标签。缺哪个盘就补哪个键（以前缺 baidu，靠 .get(ds, ds) 默认值凑巧对）。
+DS_TAG = {"quark": "qk", "115": "115", "nas": "nas", "baidu": "baidu"}
 
 
 def quarantine_candidates(src, all_files, planned_sources):
@@ -374,7 +381,8 @@ def quarantine_candidates(src, all_files, planned_sources):
     return out
 
 
-JUNK_ROOT = "_junk"
+# 隔离根目录单一来源：rules.QUARANTINE_ROOT（rules.json 也由它导出给 mfetch 用）
+JUNK_ROOT = rules.QUARANTINE_ROOT
 
 
 def junk_target(rel: str) -> str:
@@ -390,15 +398,22 @@ def sync_after_apply(plan, moved_pairs) -> None:
     ds = plan.get("ds") or ""
     tag = DS_TAG.get(ds, ds)
     pairs = set()
+    skipped = set()
     for _, t in moved_pairs:
         parts = t.split("/")
-        if len(parts) < 2 or parts[0] == "Kids":
+        if len(parts) < 2:
             continue
         group = TASK_BY_TYPE.get(parts[0])
         if not group:
+            skipped.add(parts[0])
             continue
         under = posixpath.dirname(t)[len(parts[0]) + 1:]
         pairs.add((f"{group}@{tag}", under))
+    for d in sorted(skipped):
+        print(f"提示：{d}/ 在 LitePan 没有对应的 strm 任务，本次未自动扫描/刮削"
+              f"（已知缺口：Kids）。需要时先建 kids@{tag} 任务，再手动跑："
+              f"python mediactl.py sync kids@{tag} --under \"<目录>\" --allow-noop",
+              file=sys.stderr)
     for task, under in sorted(pairs):
         print(f"自动同步：{task} --under {under!r}（扫描 → LitePan 刮削 → 刷 Jellyfin）")
         rc = run_mfetch(["sync", task, "--under", under,
@@ -650,8 +665,15 @@ def cmd_verify(args) -> int:
 
 
 def cmd_rules_export(args) -> int:
+    """导出 mfetch 用的规则集。**唯一目的地是 deploy/mfetch/rules.json**——
+    以前默认写在本目录（没有任何代码读那份），改了规则却不生效（2026-11-29 修正）。"""
     spec = rules.mfetch_spec()
-    out = Path(args.out) if args.out else Path(__file__).resolve().parent / "rules.json"
+    default_dir = mfetch_path().parent
+    if default_dir.is_dir():
+        out = Path(args.out) if args.out else default_dir / "rules.json"
+    else:
+        out = Path(args.out) if args.out else Path(__file__).resolve().parent / "rules.json"
+        print(f"[警告] 没找到 {default_dir}，规则回退写到 skill 目录；mfetch 可能读不到", file=sys.stderr)
     out.write_text(json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
     print(str(out))
     return 0

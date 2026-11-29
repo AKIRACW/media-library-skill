@@ -412,7 +412,7 @@ class CloudSource:
         if items:
             return False
         path = str(rel).replace("\\", "/").strip("/")
-        junk = "_junk/" + path
+        junk = rules.QUARANTINE_ROOT + "/" + path
         if self.exists(junk):
             return False
         self.move(path, junk)

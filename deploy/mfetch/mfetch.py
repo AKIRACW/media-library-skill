@@ -27,12 +27,13 @@
     实测：对剧集根目录调用一次，直接删掉了 15 个 strm（含 S01 全季 + S03 全季）。
 
 环境变量:
-  LITEPAN_URL    默认 http://192.168.31.183:5211
+  LITEPAN_URL    LitePan 地址。未设置时读 services.json，仍无则报错退出
+                 （2026-11-29 起不再内置任何内网地址，避免随仓库泄露拓扑）
   LITEPAN_USER   默认 admin
   LITEPAN_PASS   未设置环境变量时读 secrets.json（%APPDATA%\\media-console\\secrets.json）
-  JELLYFIN_URL   默认 http://192.168.31.183:37161
+  JELLYFIN_URL   Jellyfin 地址；取值顺序同上，未配置即报错
   JELLYFIN_TOKEN 未设置环境变量时读 secrets.json
-  PANSOU_URL     默认 http://192.168.31.183:8099
+  PANSOU_URL     pansou 地址；取值顺序同上，未配置即报错
   TMDB_API_KEY / TMDB_API_READ_ACCESS_TOKEN 环境变量优先，其次 secrets.json
 """
 import http.cookiejar
@@ -77,23 +78,31 @@ def _file_cfg(section, field):
         return ""
 
 
-def _svc(section, field, env_name, default):
-    """取值优先级：环境变量 > services.json > 内置默认。
+def _svc(section, field, env_name, default=""):
+    """取值优先级：环境变量 > services.json > 内置默认（默认为空）。
 
     这样「设置页改了」与「命令行跑」用的是同一套地址，不会出现网页里测试通过、
-    命令行却连旧地址的情况。
+    命令行却连旧地址的情况。地址类配置默认一律留空，缺了由 _need() 报可操作错误。
     """
     return os.environ.get(env_name, "").strip() or _file_cfg(section, field) or default
 
 
-LP = _svc("litepan", "url", "LITEPAN_URL", "http://192.168.31.183:5211").rstrip("/")
+def _need(url, section, env_name):
+    """地址没配就明确报错，别拿空串去拼 URL 撞 404 / 连到本机。"""
+    if url:
+        return url
+    die("%s 地址未配置：请设置环境变量 %s，或在设置页（services.json 的 %s.url）填写；"
+        "2026-11-29 起不再内置内网默认地址" % (section, env_name, section.lower()))
+
+
+LP = _svc("litepan", "url", "LITEPAN_URL").rstrip("/")
 LP_USER = _svc("litepan", "user", "LITEPAN_USER", "admin")
 LP_PASS = os.environ.get("LITEPAN_PASS", "").strip() or _secret_cfg("litepan", "password") or _file_cfg("litepan", "password")
 
-JF = _svc("jellyfin", "url", "JELLYFIN_URL", "http://192.168.31.183:37161").rstrip("/")
+JF = _svc("jellyfin", "url", "JELLYFIN_URL").rstrip("/")
 JF_TOKEN = os.environ.get("JELLYFIN_TOKEN", "").strip() or _secret_cfg("jellyfin", "token") or _file_cfg("jellyfin", "token")
 
-PS = _svc("pansou", "url", "PANSOU_URL", "http://192.168.31.183:8099").rstrip("/")
+PS = _svc("pansou", "url", "PANSOU_URL").rstrip("/")
 
 # TMDB 两种凭证：v3 API Key（拼在 query）或 Bearer Token（放 Authorization 头）
 _tmdb_secret_key = _secret_cfg("tmdb", "key")
@@ -110,21 +119,23 @@ TMDB_HOSTS = [h for h in (os.environ.get("TMDB_HOST", "").strip(),
                           "api.tmdb.org", "api.themoviedb.org") if h]
 
 
-# 作品类型 → 《家庭影音媒体库整理标准作业规范 V2.2》第三章的媒体根目录 + TMDB 检索口径 + 115 落盘任务。
+# 作品类型 → 《家庭影音媒体库整理标准作业规范 V2.2》第三章的媒体根目录 + TMDB 检索口径 + strm 任务组。
 # 规范里「剧集/动漫/综艺/系列纪录片」走 /search/tv，电影走 /search/movie。
 # 音乐与音乐视频（Music / Music Videos）是音频载体，补片流程不适用，故不在此表。
+# 任务标签默认 115；换数据源用 MEDIA_TASK_TAG 覆盖（如 baidu / qk / nas），不必改代码。
+TASK_TAG = os.environ.get("MEDIA_TASK_TAG", "").strip() or "115"
 WORK_TYPES = {
-    "movie":       {"label": "电影",   "root": "Movies",        "tmdb": "movie", "task": "movie@115"},
-    "tv":          {"label": "剧集",   "root": "TV Shows",      "tmdb": "tv",    "task": "tv@115"},
-    "anime":       {"label": "动漫",   "root": "Anime",         "tmdb": "tv",    "task": "anime@115"},
-    "variety":     {"label": "综艺节目", "root": "Variety Shows", "tmdb": "tv",  "task": "tv@115"},
-    "documentary": {"label": "纪录片", "root": "Documentary",   "tmdb": "tv",    "task": "documentary@115"},
-    "concert":     {"label": "演唱会", "root": "Concerts",      "tmdb": "movie", "task": "concerts@115"},
-    "kids":        {"label": "儿童影音", "root": "Kids",        "tmdb": "tv",    "task": "tv@115"},
+    "movie":       {"label": "电影",   "root": "Movies",        "tmdb": "movie", "task": "movie@" + TASK_TAG},
+    "tv":          {"label": "剧集",   "root": "TV Shows",      "tmdb": "tv",    "task": "tv@" + TASK_TAG},
+    "anime":       {"label": "动漫",   "root": "Anime",         "tmdb": "tv",    "task": "anime@" + TASK_TAG},
+    "variety":     {"label": "综艺节目", "root": "Variety Shows", "tmdb": "tv",  "task": "tv@" + TASK_TAG},
+    "documentary": {"label": "纪录片", "root": "Documentary",   "tmdb": "tv",    "task": "documentary@" + TASK_TAG},
+    "concert":     {"label": "演唱会", "root": "Concerts",      "tmdb": "movie", "task": "concerts@" + TASK_TAG},
+    "kids":        {"label": "儿童影音", "root": "Kids",        "tmdb": "tv",    "task": "tv@" + TASK_TAG},
 }
 DEFAULT_TYPE = "tv"
-# 115 上没有对应任务时的兜底任务（例如 Variety Shows），至少别落错类型
-TASK_FALLBACK = "tv@115"
+# 该 tag 上没有对应任务时的兜底任务（例如 Variety Shows），至少别落错类型
+TASK_FALLBACK = "tv@" + TASK_TAG
 
 def state_dir() -> str:
     """状态目录：MEDIA_STATE_DIR 环境变量优先，默认脚本同目录 state/。
@@ -329,9 +340,10 @@ class LitePan:
         self.logged_in = False
 
     def login(self):
+        base = _need(LP, "LitePan", "LITEPAN_URL")
         body = urllib.parse.urlencode({"username": LP_USER, "password": LP_PASS}).encode()
         req = urllib.request.Request(
-            LP + "/api/auth/login", data=body,
+            base + "/api/auth/login", data=body,
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
         try:
@@ -340,13 +352,13 @@ class LitePan:
         except urllib.error.HTTPError as e:
             die("登录请求失败 HTTP %s" % e.code)
         except Exception as e:
-            die("连不上 LitePan（%s）：%s" % (LP, e))
+            die("连不上 LitePan（%s）：%s" % (base, e))
         if not d.get("success"):
             die("登录失败：%s" % d.get("message"))
         self.logged_in = True
 
     def _req(self, method, path, query=None, body=None):
-        url = LP + path
+        url = _need(LP, "LitePan", "LITEPAN_URL") + path
         if query:
             url += "?" + urllib.parse.urlencode(query)
         data = None
@@ -491,14 +503,15 @@ class Jellyfin:
                   "Accept": "application/json"}
 
     def call(self, path, **q):
-        url = JF + path + ("?" + urllib.parse.urlencode(q) if q else "")
+        url = _need(JF, "Jellyfin", "JELLYFIN_URL") + path + ("?" + urllib.parse.urlencode(q) if q else "")
         req = urllib.request.Request(url, headers=self.h)
         with urllib.request.urlopen(req, timeout=90) as r:
             raw = r.read().decode("utf-8", errors="replace")
         return json.loads(raw) if raw else {}
 
     def post(self, path):
-        req = urllib.request.Request(JF + path, data=b"", headers=self.h, method="POST")
+        req = urllib.request.Request(_need(JF, "Jellyfin", "JELLYFIN_URL") + path,
+                                     data=b"", headers=self.h, method="POST")
         with urllib.request.urlopen(req, timeout=90) as r:
             return r.status
 
@@ -969,7 +982,7 @@ def season_match(note, target):
 
 
 def pansou_search(kw, timeout=60):
-    url = PS + "/api/search?" + urllib.parse.urlencode({"kw": kw})
+    url = _need(PS, "pansou", "PANSOU_URL") + "/api/search?" + urllib.parse.urlencode({"kw": kw})
     try:
         with urllib.request.urlopen(url, timeout=timeout) as r:
             raw = r.read().decode("utf-8", errors="replace")
@@ -1654,7 +1667,8 @@ def _type_of_task(task):
     return "tv"
 
 
-JUNK_DIR = "_junk"
+# 隔离目录名只有一处来源：skill 的 rules.QUARANTINE_ROOT，经 rules.json 的 quarantine_root 传过来
+JUNK_DIR = str(RULES.get("quarantine_root") or "_junk").strip("/") or "_junk"
 
 
 def is_junk(name, size=0):
@@ -2139,6 +2153,13 @@ def cmd_doctor(args):
     if not JSON_MODE:
         head("连通性体检")
     lp = LitePan()
+    if not LP:
+        checks.append({"name": "LitePan", "target": "", "ok": False,
+                       "detail": "未配置 LITEPAN_URL / services.json litepan.url"})
+        if not JSON_MODE:
+            err("LitePan —— 未配置地址：设环境变量 LITEPAN_URL，或在本机 services.json 的 litepan.url 填写")
+        emit("doctor", checks=checks, state=STATE_DIR, ok=False)
+        return 1
     try:
         lp.login()
         ts = lp.tasks()
@@ -2153,6 +2174,8 @@ def cmd_doctor(args):
         emit("doctor", checks=checks, state=STATE_DIR, ok=False)
         return 1
     try:
+        if not JF:
+            raise RuntimeError("未配置：设环境变量 JELLYFIN_URL，或 services.json 的 jellyfin.url")
         jf = Jellyfin()
         s = jf.all_series()
         checks.append({"name": "Jellyfin", "target": JF, "ok": True,
@@ -2164,6 +2187,8 @@ def cmd_doctor(args):
         if not JSON_MODE:
             err("Jellyfin %s —— %s" % (JF, e))
     try:
+        if not PS:
+            raise RuntimeError("未配置：设环境变量 PANSOU_URL，或 services.json 的 pansou.url")
         r = urllib.request.urlopen(PS + "/api/search?" + urllib.parse.urlencode({"kw": "test"}), timeout=40)
         checks.append({"name": "pansou", "target": PS, "ok": True, "detail": "HTTP %s" % r.status})
         if not JSON_MODE:

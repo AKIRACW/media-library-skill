@@ -68,7 +68,20 @@ python mediactl.py verify 275176 --expect S00:44,S01:20 --wait 120
 
 - `MEDIA_CONSOLE_HOME`：计划/日志根目录（默认 `~/.media-console`）。沙箱里可指到工作区子目录规避只读限制。
 - `MEDIA_STATE_DIR`：mfetch 状态快照目录（默认 `deploy/mfetch/state`）。日志/状态写失败会降级告警，不中断入库或同步。
+- `MEDIA_TASK_TAG`：strm 任务标签（默认 `115`；换数据源设 `baidu`/`qk`/`nas`）。mfetch 的 `movie@115`/`tv@115` 等任务名由它拼出。
+- `LITEPAN_URL` / `JELLYFIN_URL` / `PANSOU_URL`：LitePan、Jellyfin、pansou 地址。**2026-11-29 起不再内置任何内网默认值**：取值顺序为「环境变量 > `deploy/mfetch/services.json` > 报错退出」，缺了会给出可操作提示（`doctor` 里显示为「未配置」而不是连到别处）。
 - `PYTHONIOENCODING=utf-8`：GBK 终端下避免打印 `✓`/中文崩溃（mediactl 已在 import 时重配 stdout/stderr，通常无需手动设）。
+
+## 配置项的唯一来源（2026-11-29 收敛）
+
+| 事实 | 唯一来源 | 其它地方怎么拿 |
+|---|---|---|
+| 隔离目录名 | `rules.QUARANTINE_ROOT`（`_junk`） | mediactl `JUNK_ROOT`、source 搬运、incoming 计划都用它；mfetch 经 `rules.json` 的 `quarantine_root` 读 |
+| 媒体库目录名 | `incoming.TYPE_DIR` | mediactl 的 `TASK_BY_TYPE` 由它派生；mfetch 的 `WORK_TYPES[*].root` 与之同名 |
+| 规则集（扩展名/垃圾/命名/语言） | `rules.py` | `mediactl rules export` 写到 **`deploy/mfetch/rules.json`**（唯一一份，别再在 skill 目录留副本） |
+| 数据源 → 任务标签 | mediactl `DS_TAG`（115/qk/nas/**baidu**） | `sync_after_apply` 拼 `{group}@{tag}` |
+
+Kids 的已知缺口：LitePan 侧没有 `kids@*` strm 任务，`Kids/` 下的内容会正常入库但**不会自动扫描/刮削**；`sync_after_apply` 会打印提示，需要时先建任务再手动 `sync kids@<tag>`。
 
 ## 硬性规则：季号与集号一律以 TMDB 的结构为准（2026-11-28 用户拍板）
 

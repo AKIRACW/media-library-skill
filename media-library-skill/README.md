@@ -1,4 +1,4 @@
-﻿# 媒体库管理 Skill
+# 媒体库管理 Skill
 
 从 WebUI 收敛出来的「Agent 通用 skill」内核：一个 Python CLI + 一套规则，不依赖 Node 服务、不依赖浏览器。任何 Agent 只要会调用命令行，就能扫描、分析、入库、纠偏、同步、核验。
 
@@ -51,7 +51,6 @@ media-library-skill/
 ├─ tmdb.py                 # TMDB：中文回退链、同名歧义、季集核验
 ├─ source.py               # 数据源：LocalSource（本地/UNC）+ CloudSource（115/夸克，LitePan）
 ├─ mediactl.py             # CLI：doctor / incoming / organize / sync / verify / rules
-├─ rules.json              # `mediactl rules export` 产物，供 mfetch.py 读取
 ├─ tests/                  # 41 个用例
 └─ archive/organize-prototypes/  # 从 .tmp 抽出的云端整理原型（JS，仅参考）
 ```
@@ -92,7 +91,7 @@ python mediactl.py verify 93405 --expect S01:9,S02:7
 
 ## 规则与 mfetch 同源
 
-`rules.py` 是唯一规则源；`mediactl.py rules export` 生成 `rules.json`，`deploy/mfetch/mfetch.py` 启动时读取同一文件。
+`rules.py` 是唯一规则源；`mediactl.py rules export` 把规则写到 **`deploy/mfetch/rules.json`**（唯一一份，mfetch 启动时读它）。2026-11-29 前这里还留过一份 skill 目录下的 `rules.json`，没有任何代码读它、且内容已漂移，已删除。
 
 ## 测试
 

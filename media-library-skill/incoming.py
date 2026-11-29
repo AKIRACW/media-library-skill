@@ -933,7 +933,7 @@ def analyze_entries(
                     x["junk"] = True
                     x["junkReason"] = "版本落选（保留 %s）" % (best.get("group") or "首个版本")
                     # 目标就是 _junk 下的原路径：表格与 JSON 都与实际移动一致
-                    x["target"] = "_junk/" + str(x["source"]).replace("\\", "/").lstrip("/")
+                    x["target"] = rules.QUARANTINE_ROOT + "/" + str(x["source"]).replace("\\", "/").lstrip("/")
                     x["renamed"] = False
 
         companions: list[dict] = []
@@ -977,7 +977,7 @@ def analyze_entries(
                 d = s["dir"]
                 if any(d == jd or d.startswith(jd + "/") for jd in junk_dirs):
                     companions.append({"source": s["rel"], "size": s["size"], "name": s["name"],
-                                       "target": "_junk/" + s["rel"], "junk": True,
+                                       "target": rules.QUARANTINE_ROOT + "/" + s["rel"], "junk": True,
                                        "junkReason": "跟随落选版本"})
 
         first_parts = str(first["rel"]).split("/")
